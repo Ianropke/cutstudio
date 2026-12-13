@@ -1,0 +1,30 @@
+[project]
+name = "cutstudio"
+version = "1.0.0"
+description = "Lokal-først, agent-først videoredigeringsapp med MCP, segment-cache, beat-analyse og hybrid browser-studie"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26.0",
+    "pillow>=10.4.0",
+    "pydantic>=2.9.0",
+]
+
+[project.optional-dependencies]
+ai = [
+    "accelerate>=1.16.0",
+    "google-genai>=1.0.0",
+    "mlx-whisper>=0.4.0",
+    "torch>=2.5.0",
+    "torchvision>=0.20.0",
+    "transformers>=4.49.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

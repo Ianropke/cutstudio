@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="da">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CutStudio · Agent-Først Videoværksted</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="badge">CUTSTUDIO</span>
+      <div>
+        <h1 id="project-title">CutStudio</h1>
+        <p class="subtitle" id="project-subtitle">Lokal-først &amp; agent-først videoværksted</p>
+      </div>
+    </div>
+
+    <div class="top-controls">
+      <div class="picker-inline">
+        <label for="select-project">Projekt</label>
+        <select id="select-project"></select>
+      </div>
+      <div class="stats" aria-label="Projektstatus">
+        <div class="stat"><span class="stat-label">Råfiler</span><strong id="stat-raw">0</strong></div>
+        <div class="stat"><span class="stat-label">Indekseret</span><strong id="stat-indexed">0</strong></div>
+        <div class="stat"><span class="stat-label">Cache</span><strong id="stat-cache">0 MB</strong></div>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section id="empty-state" class="card empty-card hidden" aria-live="polite">
+      <h2>Ingen aktive projekter eller tidslinjer endnu</h2>
+      <p>Opret et nyt projekt herunder, eller montér en eksisterende mappe via MCP (<code>create_project</code>).</p>
+      <form id="create-project-form" class="inline-form">
+        <input type="text" id="new-proj-name" placeholder="Projektnavn (f.eks. Sommer i Toscana)" required />
+        <input type="text" id="new-proj-ext" placeholder="Valgfri ekstern sti (f.eks. /Users/.../bryllupsvideo)" />
+        <button type="submit" class="btn btn-primary">Opret / Montér projekt</button>
+      </form>
+    </section>
+
+    <div id="workspace" class="workspace hidden">
+      <!-- Venstre hovedspalte: Toolbar + Afspiller + Multi-track Tidslinje -->
+      <section class="main-col">
+        <div class="card toolbar">
+          <div class="toolbar-left">
+            <div class="picker-inline">
+              <label for="select-a">Version A</label>
+              <select id="select-a"></select>
+            </div>
+            <div class="picker-inline">
+              <label for="select-b">Sammenlign (B)</label>
+              <select id="select-b"><option value="">Ingen</option></select>
+            </div>
+            <button type="button" id="btn-ab-toggle" class="btn btn-secondary" disabled title="Skift A/B ved samme tidskode (tast B)">
+              Viser A · Skift til B
+            </button>
+          </div>
+
+          <div class="toolbar-right">
+            <button type="button" id="btn-undo" class="btn btn-ghost" disabled title="Fortryd seneste tidslinjeændring">↶ Fortryd</button>
+            <button type="button" id="btn-export" class="btn btn-secondary" title="Eksportér FCPXML 1.10 + OpenTimelineIO">Eksportér XML/OTIO</button>
+            <button type="button" id="btn-render" class="btn btn-accent" title="Hurtig render med segment-cache">▶ Hurtig Render</button>
+          </div>
+        </div>
+
+        <div id="job-banner" class="card job-banner hidden" aria-live="polite">
+          <div class="job-text"><strong id="job-label">Renderer...</strong> <span id="job-msg"></span></div>
+          <div class="progress-track"><div id="job-bar" class="progress-fill" style="width:0%"></div></div>
+        </div>
+
+        <div class="card player-card">
+          <div class="video-stage">
+            <video id="video-player" playsinline preload="metadata"></video>
+            <div id="no-video-overlay" class="no-video hidden">
+              <p>Denne tidslinje er ikke renderet endnu. Klik på <strong>Hurtig Render</strong> herover.</p>
+            </div>
+            <div class="hud-overlay">
+              <span id="hud-version" class="hud-chip">v01</span>
+              <span id="hud-tc" class="hud-tc">00:00.00</span>
+              <span id="hud-clip" class="hud-chip hud-clip">—</span>
+            </div>
+          </div>
+
+          <div class="transport">
+            <div class="transport-buttons">
+              <button type="button" id="btn-back-half" class="btn btn-ghost" title="Tilbage 0,5 s">−0,5s</button>
+              <button type="button" id="btn-prev-frame" class="btn btn-ghost" title="Forrige frame (,)">◀ 1f</button>
+              <button type="button" id="btn-play" class="btn btn-primary" title="Afspil / Pause (Mellemrum)">Afspil</button>
+              <button type="button" id="btn-next-frame" class="btn btn-ghost" title="Næste frame (.)">1f ▶</button>
+              <button type="button" id="btn-fwd-half" class="btn btn-ghost" title="Frem 0,5 s">+0,5s</button>
+              <button type="button" id="btn-split" class="btn btn-secondary" title="Split valgt klip ved playhead (tast S)">✂ Split (S)</button>
+            </div>
+            <div class="scrubber-wrap">
+              <input type="range" id="scrubber" min="0" max="100" step="0.04" value="0" aria-label="Tidslinje-scrubber" />
+              <div class="time-meta">
+                <span id="meta-active-clip">Aktivt klip: —</span>
+                <span id="meta-duration">00:00.00 / 00:00.00</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Multi-Track Tidslinje -->
+        <div class="card timeline-card">
+          <div class="section-head">
+            <h2>Multi-Track Tidslinje</h2>
+            <span class="hint" id="timeline-summary">Klik et klip for at inspicere eller trimme · J/K/L styrer afspilning</span>
+          </div>
+
+          <div class="track-row">
+            <div class="track-label">V1 Klip</div>
+            <div id="track-v1" class="timeline-strip" role="list"></div>
+          </div>
+          <div class="track-row">
+            <div class="track-label">V2 Tekst</div>
+            <div id="track-v2" class="audio-strip"></div>
+          </div>
+          <div class="track-row">
+            <div class="track-label">A1–A3 Lyd</div>
+            <div id="track-audio" class="audio-strip"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Højre arbejdsdock: Inspektør / Mediebibliotek / QA & Diff / Feedback -->
+      <aside class="side-col">
+        <div class="card dock-card">
+          <nav class="tab-bar" role="tablist" aria-label="Værktøjspalette">
+            <button type="button" class="tab-btn active" data-tab="inspector" role="tab" aria-selected="true">Inspektør</button>
+            <button type="button" class="tab-btn" data-tab="media" role="tab" aria-selected="false">Medier</button>
+            <button type="button" class="tab-btn" data-tab="qa" role="tab" aria-selected="false">QA &amp; Diff</button>
+            <button type="button" class="tab-btn" data-tab="feedback" role="tab" aria-selected="false">Feedback</button>
+          </nav>
+
+          <!-- Tab 1: Klip-inspektør -->
+          <div id="tab-inspector" class="tab-pane active">
+            <p class="hint" id="insp-empty">Vælg et klip i V1-tidslinjen her til venstre for at redigere det.</p>
+            <form id="inspector-form" class="stack-form hidden">
+              <div class="insp-header">
+                <strong id="insp-id">seg_01</strong>
+                <span id="insp-clip-id" class="mono-pill">clip_id</span>
+              </div>
+              <label>Scenenavn
+                <input type="text" id="insp-scene" />
+              </label>
+              <div class="grid-2">
+                <label>Ind (sek)
+                  <input type="number" step="0.04" min="0" id="insp-in" />
+                </label>
+                <label>Ud (sek)
+                  <input type="number" step="0.04" min="0.08" id="insp-out" />
+                </label>
+              </div>
+              <div class="grid-2">
+                <label>Hastighed (×)
+                  <input type="number" step="0.05" min="0.1" max="4.0" id="insp-speed" />
+                </label>
+                <label>Format / Ramme
+                  <select id="insp-layout">
+                    <option value="postcard">Postkort (#F4EFE6)</option>
+                    <option value="fill">Fuld ramme (fill)</option>
+                    <option value="fit">Tilpas (fit)</option>
+                    <option value="diptych">Diptykon (2-delt)</option>
+                    <option value="triptych">Triptykon (3-delt)</option>
+                  </select>
+                </label>
+              </div>
+              <label>Reallyd gain (dB)
+                <input type="number" step="0.5" min="-36" max="24" id="insp-gain" />
+              </label>
+              <label>Klippenote
+                <textarea id="insp-note" rows="2"></textarea>
+              </label>
+              <div class="btn-row">
+                <button type="submit" class="btn btn-primary">Gem ændring</button>
+                <button type="button" id="btn-insp-strip" class="btn btn-secondary">Vis cut-stribe</button>
+              </div>
+              <div class="btn-row">
+                <button type="button" id="btn-move-left" class="btn btn-ghost">◀ Flyt før</button>
+                <button type="button" id="btn-move-right" class="btn btn-ghost">Flyt efter ▶</button>
+                <button type="button" id="btn-delete-seg" class="btn btn-danger">Slet klip</button>
+              </div>
+              <div id="insp-strip-wrap" class="strip-wrap hidden">
+                <img id="insp-strip-img" alt="12-frame cut-stribe" />
+              </div>
+            </form>
+          </div>
+
+          <!-- Tab 2: Mediebibliotek -->
+          <div id="tab-media" class="tab-pane">
+            <div class="search-bar">
+              <input type="search" id="media-query" placeholder="Søg på klip, sted, tekst eller tag..." />
+              <button type="button" id="btn-media-search" class="btn btn-secondary">Søg</button>
+            </div>
+            <div id="media-list" class="media-list"></div>
+          </div>
+
+          <!-- Tab 3: QA & A/B Diff -->
+          <div id="tab-qa" class="tab-pane">
+            <div class="btn-row">
+              <button type="button" id="btn-run-qa" class="btn btn-primary">Kør pre-render QA</button>
+              <button type="button" id="btn-run-diff" class="btn btn-secondary">Beregn A/B Diff</button>
+            </div>
+            <div id="qa-results" class="qa-box">
+              <p class="hint">Klik på <strong>Kør pre-render QA</strong> for at tjekke manglende filer, jump-cuts, Safe Zones og musikstilhed.</p>
+            </div>
+            <div id="diff-results" class="qa-box"></div>
+          </div>
+
+          <!-- Tab 4: Feedback til AI-agent -->
+          <div id="tab-feedback" class="tab-pane">
+            <form id="feedback-form" class="stack-form">
+              <div class="form-row">
+                <span class="tc-pill" id="form-tc">Ved 00:00.00</span>
+                <span class="clip-pill" id="form-clip">Intet aktivt klip</span>
+              </div>
+              <select id="feedback-category" aria-label="Kategori">
+                <option value="timing">Timing / reaktion</option>
+                <option value="overgang">Overgang / match cut</option>
+                <option value="lyd">Lyd / ducking / beat</option>
+                <option value="komposition">Format / komposition</option>
+                <option value="tekst">Titel / tekst / interview</option>
+              </select>
+              <textarea id="feedback-text" rows="3" placeholder="Skriv instruks til agenten ved denne tidskode..." required></textarea>
+              <button type="submit" class="btn btn-primary">Tilføj &amp; gem note</button>
+            </form>
+            <div class="btn-row">
+              <button type="button" id="btn-copy-prompt" class="btn btn-accent">Kopiér Agent-prompt</button>
+              <span id="save-status" class="hint" aria-live="polite"></span>
+            </div>
+            <ul id="feedback-list" class="feedback-list"></ul>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

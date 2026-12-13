@@ -1,0 +1,101 @@
+"""Tests for CutStudio HTTP Studio-API (GET state, trim/split/undo, QA, async render job, path traversal)."""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from cutstudio.ingest import ingest_directory
+from cutstudio.project_store import ProjectStore
+from cutstudio.schema import Timeline, VideoSegment
+from server import make_handler
+from tests.conftest import make_synthetic_video
+
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _req(url: str, method: str = "GET", body: dict | None = None) -> tuple[int, dict]:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
+    with _NO_PROXY_OPENER.open(req, timeout=15) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+def test_http_studio_api_lifecycle(tmp_path: Path) -> None:
+    store = ProjectStore(tmp_path)
+    store.create_project("HTTP Film", project_id="http_film")
+    root = store.resolve_project_root("http_film")
+    make_synthetic_video(root / "raw" / "shot_1.mov", 320, 180, 25, 2.4, 440)
+    ingest_directory(root / "raw", root / "proxies", root / "index" / "clips_index.json", skip_whisper=True, skip_gemini=True, detect_shots=False)
+
+    tl = Timeline(
+        name="demo",
+        version="v01",
+        v1_segments=[VideoSegment(id="seg_01", clip_id="shot_1", in_sec=0.0, out_sec=2.0)],
+    )
+    store.save_timeline("http_film", "demo_v01", tl, snapshot=False)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(store))
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+
+    try:
+        code, health = _req(f"{base}/api/health")
+        assert code == 200 and health["ok"]
+
+        _, st = _req(f"{base}/api/state?project=http_film")
+        assert st["indexed_clips_count"] == 1
+        assert st["versions"][0]["id"] == "demo_v01"
+
+        # Split ved 1.0s
+        _, split_res = _req(
+            f"{base}/api/timeline/http_film/demo_v01/segment/split",
+            method="POST",
+            body={"segment_id": "seg_01", "at_timeline_sec": 1.0},
+        )
+        assert split_res["segments"] == 2
+
+        # QA check
+        _, qa = _req(f"{base}/api/qa/http_film/demo_v01", method="POST", body={})
+        assert "issues" in qa
+
+        # Async cached render
+        _, job_resp = _req(f"{base}/api/render/http_film/demo_v01", method="POST", body={})
+        jid = job_resp["job_id"]
+        for _ in range(40):
+            _, job = _req(f"{base}/api/jobs/{jid}")
+            if job["status"] in ("done", "error"):
+                break
+            time.sleep(0.25)
+        assert job["status"] == "done"
+        assert Path(job["result"]["out_mp4"]).exists()
+
+        # Undo tilbage til 1 segment
+        _, undo_res = _req(f"{base}/api/timeline/http_film/demo_v01/undo", method="POST", body={})
+        assert undo_res["segments"] == 1
+
+        # Feedback
+        _, fb = _req(
+            f"{base}/api/feedback/http_film/demo_v01",
+            method="POST",
+            body={"notes": [{"time_sec": 0.5, "clip_id": "seg_01", "category": "timing", "text": "Godt smil"}]},
+        )
+        assert fb["count"] == 1
+
+        # Path traversal afvises
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            _req(f"{base}/media/http_film/exports/../../etc/passwd")
+        assert exc_info.value.code == 400
+    finally:
+        srv.shutdown()
+        srv.server_close()

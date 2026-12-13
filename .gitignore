@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+bin/
+*.pyc
+.pytest_cache/
+.segment_cache/
+.audio_cache/
+.DS_Store
+*.tmp
+dist/
+build/
+exports/*.mp4
+packaging/pkg/
+packaging/*.zip
+projects/
+projects.json

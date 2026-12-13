@@ -1,0 +1,152 @@
+"""Content-addressed segment-cache med SHA-256 hash og automatisk LRU-oprydning."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+from pathlib import Path
+
+from cutstudio.inspect import resolve_project_path
+from cutstudio.schema import ClipEntry, Timeline, VideoSegment
+
+
+def _file_fingerprint(path: Path) -> str:
+    try:
+        st = path.stat()
+        return f"{path.name}:{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return str(path)
+
+
+def compute_segment_cache_key(
+    seg: VideoSegment,
+    clip: ClipEntry,
+    timeline: Timeline,
+    clips_map: dict[str, ClipEntry],
+    project_root: Path,
+    use_originals: bool,
+) -> str:
+    """Beregn deterministisk SHA-256 nøgle over alle visuelle input og parametre for ét V1-segment."""
+    media_fp = ""
+    if seg.video_override:
+        ov_p = resolve_project_path(project_root, seg.video_override)
+        media_fp = f"override:{_file_fingerprint(ov_p)}"
+    else:
+        src_p = resolve_project_path(project_root, clip.source_path)
+        px_p = resolve_project_path(project_root, clip.proxy_path) if clip.proxy_path else None
+        active_p = src_p if (use_originals or seg.crop or seg.rotate_deg or not px_p or not px_p.exists()) else px_p
+        media_fp = _file_fingerprint(active_p)
+
+    lut_fp = ""
+    if timeline.look_lut:
+        lut_p = resolve_project_path(project_root, timeline.look_lut)
+        lut_fp = _file_fingerprint(lut_p)
+
+    panel_fps = []
+    for p in seg.companion_panels:
+        pc = clips_map.get(p.clip_id)
+        p_fp = _file_fingerprint(resolve_project_path(project_root, pc.source_path)) if pc else p.clip_id
+        panel_fps.append({"panel": p.model_dump(), "fp": p_fp})
+
+    payload = {
+        "schema": "cutstudio_seg_v1",
+        "media_fp": media_fp,
+        "lut_fp": lut_fp,
+        "w": timeline.width,
+        "h": timeline.height,
+        "fps": timeline.fps,
+        "grain": timeline.film_grain,
+        "default_stab": timeline.default_stabilize,
+        "seg": {
+            "clip_id": seg.clip_id,
+            "in_sec": seg.in_sec,
+            "out_sec": seg.out_sec,
+            "speed": seg.speed,
+            "optical_flow": seg.optical_flow,
+            "layout_mode": seg.layout_mode,
+            "bg_color": seg.bg_color,
+            "crop": seg.crop.model_dump() if seg.crop else None,
+            "rotate_deg": seg.rotate_deg,
+            "gamma": seg.gamma,
+            "brightness": seg.brightness,
+            "zoom_start": seg.zoom_start,
+            "zoom_end": seg.zoom_end,
+            "stabilize": seg.stabilize,
+            "stabilize_smoothing": seg.stabilize_smoothing,
+            "video_override": seg.video_override,
+            "video_override_offset_sec": seg.video_override_offset_sec,
+            "panels": panel_fps,
+        },
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+class SegmentCache:
+    """Disk-baseret segment-cache med automatisk LRU-begrænsning (standard max 4 GB)."""
+
+    def __init__(self, cache_dir: Path, max_bytes: int = 4 * 1024 * 1024 * 1024):
+        self.cache_dir = cache_dir
+        self.max_bytes = max_bytes
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def path_for(self, key: str) -> Path:
+        return self.cache_dir / f"{key}.mp4"
+
+    def get(self, key: str) -> Path | None:
+        p = self.path_for(key)
+        if p.exists() and p.stat().st_size > 128:
+            os.utime(p, None)
+            return p
+        return None
+
+    def put(self, key: str, rendered_file: Path) -> Path:
+        dst = self.path_for(key)
+        tmp = self.cache_dir / f"{key}.mp4.tmp"
+        shutil.copy2(rendered_file, tmp)
+        os.replace(tmp, dst)
+        self.evict_if_needed()
+        return dst
+
+    def evict_if_needed(self) -> int:
+        files = []
+        total = 0
+        for f in self.cache_dir.glob("*.mp4"):
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            files.append((st.st_mtime_ns, st.st_size, f))
+            total += st.st_size
+        if total <= self.max_bytes:
+            return 0
+        files.sort(key=lambda x: x[0])
+        removed = 0
+        for _, sz, f in files:
+            if total <= self.max_bytes:
+                break
+            try:
+                f.unlink()
+                total -= sz
+                removed += 1
+            except OSError:
+                pass
+        return removed
+
+    def stats(self) -> dict:
+        total = 0
+        count = 0
+        for f in self.cache_dir.glob("*.mp4"):
+            try:
+                total += f.stat().st_size
+                count += 1
+            except OSError:
+                pass
+        return {
+            "cache_dir": str(self.cache_dir),
+            "entries": count,
+            "size_mb": round(total / (1024 * 1024), 2),
+            "max_mb": round(self.max_bytes / (1024 * 1024), 1),
+        }

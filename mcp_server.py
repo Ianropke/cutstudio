@@ -1,0 +1,821 @@
+#!/usr/bin/env python3
+"""CutStudio MCP Server v1.0 — lokal agent-first videoredigeringsmotor (JSON-RPC 2.0 over stdio).
+
+Nul eksterne MCP-afhængigheder: ren Python stdlib + CutStudios lokale Pillow/NumPy/FFmpeg-motor.
+Returnerer strukturerede diffs og inline PNG-kontaktark/striber så AI-agenter aldrig klipper i blinde.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(os.environ.get("CUTSTUDIO_ROOT") or Path(__file__).resolve().parent).resolve()
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from cutstudio.audio_mix import generate_auto_duck_keyframes
+from cutstudio.beats import analyze_music_profile
+from cutstudio.exporters import export_fcpxml, export_otio
+from cutstudio.ingest import ingest_directory
+from cutstudio.inspect import (
+    extract_frame_anchor,
+    render_compare_image,
+    render_strip_image,
+    render_timeline_storyboard_image,
+    resolve_project_path,
+    to_png_bytes,
+)
+from cutstudio.mixed_media import build_freeze_sketch_clip, track_video_point
+from cutstudio.presets import EDIT_PRESETS, apply_edit_preset, assemble_timelines, clone_aspect_variant
+from cutstudio.project_store import ProjectStore, safe_subpath, slugify
+from cutstudio.qa import validate_timeline_qa
+from cutstudio.renderer import render_timeline
+from cutstudio.schema import (
+    AudioClip,
+    CropBox,
+    Timeline,
+    TitleCard,
+    VideoSegment,
+    quantize_to_fps,
+)
+from cutstudio.search import search_clips
+from cutstudio.transcript_edit import build_interview_segments
+
+
+def _get_store() -> ProjectStore:
+    ws = Path(os.environ.get("CUTSTUDIO_WORKSPACE") or ROOT).resolve()
+    return ProjectStore(ws)
+
+
+def _text_res(obj: object) -> dict:
+    txt = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False, indent=2)
+    return {"content": [{"type": "text", "text": txt}]}
+
+
+def _img_res(im, summary: str) -> dict:
+    b64 = base64.b64encode(to_png_bytes(im)).decode("ascii")
+    return {
+        "content": [
+            {"type": "text", "text": summary},
+            {"type": "image", "data": b64, "mimeType": "image/png"},
+        ]
+    }
+
+
+def _save_and_summarize(store: ProjectStore, pid: str, tid: str, new_tl: Timeline, prev_tl: Timeline | None = None) -> dict:
+    store.save_timeline(pid, tid, new_tl, snapshot=(prev_tl is not None))
+    diff = store.diff_timelines(prev_tl, new_tl, prev_tl.version, new_tl.version).model_dump() if prev_tl else None
+    return {
+        "ok": True,
+        "projectId": pid,
+        "timelineId": tid,
+        "duration_sec": round(new_tl.total_duration_sec, 3),
+        "segments": len(new_tl.v1_segments),
+        "diff": diff,
+    }
+
+
+# ---------- Værktøjs-implementationer ----------
+
+def tool_list_projects(_args: dict) -> dict:
+    store = _get_store()
+    return _text_res({"workspace": str(store.workspace_root), "projects": store.list_projects()})
+
+
+def tool_create_project(args: dict) -> dict:
+    store = _get_store()
+    if args.get("externalPath"):
+        cfg = store.register_external_project(
+            project_id=args.get("projectId") or args["name"],
+            root_path=Path(args["externalPath"]),
+            name=args["name"],
+            description=args.get("description", ""),
+            read_only_edits=bool(args.get("readOnlyEdits", False)),
+        )
+    else:
+        cfg = store.create_project(
+            name=args["name"],
+            project_id=args.get("projectId"),
+            description=args.get("description", ""),
+            default_fps=float(args.get("fps", 25.0)),
+            default_aspect=args.get("aspect", "16:9"),
+        )
+    return _text_res({"ok": True, "project": cfg.model_dump(), "root": str(store.resolve_project_root(cfg.id))})
+
+
+def tool_get_project_state(args: dict) -> dict:
+    store = _get_store()
+    pid = args["projectId"]
+    cfg = store.get_config(pid)
+    idx = store.load_index(pid)
+    tls = store.list_timelines(pid)
+    return _text_res({
+        "project": cfg.model_dump(),
+        "root": str(store.resolve_project_root(pid)),
+        "indexed_clips": len(idx.clips),
+        "timelines": tls,
+    })
+
+
+def tool_ingest_media(args: dict) -> dict:
+    store = _get_store()
+    pid = args["projectId"]
+    root = store.resolve_project_root(pid)
+    cfg = store.get_config(pid)
+    if cfg.read_only_edits:
+        raise PermissionError(f"Projekt '{pid}' er read-only.")
+    idx = ingest_directory(
+        input_dir=root / "raw",
+        proxy_dir=root / "proxies",
+        output_index=root / "index" / "clips_index.json",
+        processed_dir=root / "processed",
+        only_subdir=args.get("subdir"),
+        merge=bool(args.get("merge", True)),
+        skip_whisper=bool(args.get("skipWhisper", False)),
+        skip_gemini=bool(args.get("skipGemini", True)),
+        detect_shots=bool(args.get("detectShots", True)),
+        force_proxy=bool(args.get("forceProxy", False)),
+    )
+    return _text_res({"ok": True, "projectId": pid, "total_clips": len(idx.clips)})
+
+
+def tool_search_clips(args: dict) -> dict:
+    store = _get_store()
+    idx = store.load_index(args["projectId"])
+    hits = search_clips(
+        idx,
+        query=args.get("query"),
+        orientation=args.get("orientation"),
+        media_type=args.get("mediaType"),
+        min_duration=args.get("minDuration"),
+        max_duration=args.get("maxDuration"),
+        has_audio=args.get("hasAudio"),
+        min_peaks=args.get("minPeaks"),
+        limit=int(args.get("limit", 25)),
+    )
+    return _text_res({"count": len(hits), "clips": hits})
+
+
+def tool_list_timelines(args: dict) -> dict:
+    store = _get_store()
+    return _text_res({"projectId": args["projectId"], "timelines": store.list_timelines(args["projectId"])})
+
+
+def tool_get_timeline(args: dict) -> dict:
+    store = _get_store()
+    tl = store.load_timeline(args["projectId"], args["timelineId"])
+    return _text_res({
+        "timeline": tl.model_dump(),
+        "total_duration_sec": round(tl.total_duration_sec, 3),
+        "layout": [
+            {
+                "id": it["segment"].id,
+                "clip_id": it["segment"].clip_id,
+                "start": it["timeline_start"],
+                "end": it["timeline_end"],
+                "dur": it["timeline_duration"],
+            }
+            for it in tl.computed_v1_layout()
+        ],
+    })
+
+
+def tool_create_timeline(args: dict) -> dict:
+    store = _get_store()
+    pid = args["projectId"]
+    tid = slugify(args["timelineId"])
+    cfg = store.get_config(pid)
+    aspect = args.get("aspect", cfg.default_aspect)
+    w, h = (1920, 1080) if aspect == "16:9" else (1080, 1920)
+    tl = Timeline(
+        name=args.get("name") or tid,
+        version=args.get("version", "v01"),
+        description=args.get("description", ""),
+        fps=float(args.get("fps", cfg.default_fps)),
+        aspect_ratio=aspect,
+        width=w,
+        height=h,
+        look_lut=args.get("lookLut", cfg.default_lut),
+        film_grain=float(args.get("filmGrain", 0.0)),
+    )
+    return _text_res(_save_and_summarize(store, pid, tid, tl))
+
+
+def tool_upsert_segment(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    prev = store.load_timeline(pid, tid)
+    idx = store.load_index(pid)
+    data = prev.model_dump()
+    segs = data["v1_segments"]
+    seg_payload = dict(args["segment"])
+    if seg_payload["clip_id"] not in idx.by_id():
+        raise KeyError(f"Ukendt clip_id: '{seg_payload['clip_id']}'")
+    new_seg = VideoSegment.model_validate(seg_payload).model_dump()
+
+    existing_i = next((i for i, s in enumerate(segs) if s["id"] == new_seg["id"]), None)
+    if existing_i is not None:
+        segs[existing_i] = new_seg
+    elif args.get("insertAt") is not None:
+        pos = max(0, min(len(segs), int(args["insertAt"])))
+        segs.insert(pos, new_seg)
+    else:
+        segs.append(new_seg)
+
+    new_tl = Timeline.model_validate(data)
+    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+
+
+def tool_trim_segment(args: dict) -> dict:
+    store = _get_store()
+    pid, tid, sid = args["projectId"], args["timelineId"], args["segmentId"]
+    prev = store.load_timeline(pid, tid)
+    data = prev.model_dump()
+    seg = next((s for s in data["v1_segments"] if s["id"] == sid), None)
+    if seg is None:
+        raise KeyError(f"Segment '{sid}' ikke fundet i '{tid}'.")
+    for k_arg, k_fld in (
+        ("inSec", "in_sec"),
+        ("outSec", "out_sec"),
+        ("speed", "speed"),
+        ("layoutMode", "layout_mode"),
+        ("audioGainDb", "audio_gain_db"),
+        ("audioInOffset", "audio_in_offset"),
+        ("audioOutOffset", "audio_out_offset"),
+        ("transitionIn", "transition_in"),
+        ("note", "note"),
+    ):
+        if k_arg in args and args[k_arg] is not None:
+            seg[k_fld] = args[k_arg]
+    new_tl = Timeline.model_validate(data)
+    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+
+
+def tool_split_segment(args: dict) -> dict:
+    store = _get_store()
+    pid, tid, sid = args["projectId"], args["timelineId"], args["segmentId"]
+    prev = store.load_timeline(pid, tid)
+    at_tl_sec = float(args["atTimelineSec"])
+    layout = prev.computed_v1_layout()
+    target_item = next((it for it in layout if it["segment"].id == sid), None)
+    if target_item is None:
+        raise KeyError(f"Segment '{sid}' ikke fundet.")
+    t_start = float(target_item["timeline_start"])
+    t_end = float(target_item["timeline_end"])
+    if not (t_start + 0.08 < at_tl_sec < t_end - 0.08):
+        raise ValueError(f"atTimelineSec={at_tl_sec:.2f}s skal ligge inden for [{t_start:.2f}, {t_end:.2f}]s.")
+
+    seg: VideoSegment = target_item["segment"]
+    split_src = quantize_to_fps(seg.in_sec + (at_tl_sec - t_start) * seg.speed, prev.fps)
+    part_a = seg.model_copy(update={"out_sec": split_src})
+    part_b = seg.model_copy(update={"id": f"{seg.id}_b", "in_sec": split_src, "transition_in": "cut"})
+
+    data = prev.model_dump()
+    pos = next(i for i, s in enumerate(data["v1_segments"]) if s["id"] == sid)
+    data["v1_segments"][pos : pos + 1] = [part_a.model_dump(), part_b.model_dump()]
+    new_tl = Timeline.model_validate(data)
+    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+
+
+def tool_reorder_segments(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    prev = store.load_timeline(pid, tid)
+    by_id = {s.id: s for s in prev.v1_segments}
+    order = list(args["segmentIds"])
+    if set(order) != set(by_id.keys()) or len(order) != len(by_id):
+        raise ValueError("segmentIds skal indeholde præcis alle eksisterende V1-segmenters ID'er én gang.")
+    data = prev.model_dump()
+    data["v1_segments"] = [by_id[sid].model_dump() for sid in order]
+    new_tl = Timeline.model_validate(data)
+    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+
+
+def tool_delete_segment(args: dict) -> dict:
+    store = _get_store()
+    pid, tid, sid = args["projectId"], args["timelineId"], args["segmentId"]
+    prev = store.load_timeline(pid, tid)
+    data = prev.model_dump()
+    before = len(data["v1_segments"])
+    data["v1_segments"] = [s for s in data["v1_segments"] if s["id"] != sid]
+    if len(data["v1_segments"]) == before:
+        raise KeyError(f"Segment '{sid}' ikke fundet.")
+    new_tl = Timeline.model_validate(data)
+    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+
+
+def tool_apply_edit_preset(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    prev = store.load_timeline(pid, tid)
+    new_tl, touched = apply_edit_preset(prev, args["preset"], segment_ids=args.get("segmentIds"))
+    res = _save_and_summarize(store, pid, tid, new_tl, prev)
+    res["updated_segments"] = touched
+    return _text_res(res)
+
+
+def tool_assemble_timelines(args: dict) -> dict:
+    store = _get_store()
+    pid = args["projectId"]
+    out_id = slugify(args["outTimelineId"])
+    music_clip = AudioClip.model_validate(args["musicClip"]) if args.get("musicClip") else None
+    new_tl = assemble_timelines(
+        project_store=store,
+        project_id=pid,
+        scene_specs=args["scenes"],
+        name=args.get("name") or out_id,
+        version=args.get("version", "v01"),
+        description=args.get("description", ""),
+        aspect_ratio=args.get("aspect", "16:9"),
+        look_lut=args.get("lookLut"),
+        film_grain=float(args.get("filmGrain", 0.0)),
+        music_clip=music_clip,
+    )
+    prev = None
+    try:
+        prev = store.load_timeline(pid, out_id)
+    except FileNotFoundError:
+        pass
+    return _text_res(_save_and_summarize(store, pid, out_id, new_tl, prev))
+
+
+def tool_clone_aspect_variant(args: dict) -> dict:
+    store = _get_store()
+    pid = args["projectId"]
+    src_tl = store.load_timeline(pid, args["sourceTimelineId"])
+    out_id = slugify(args["outTimelineId"])
+    variant = clone_aspect_variant(src_tl, target_aspect=args["targetAspect"], new_version=args.get("version"))
+    return _text_res(_save_and_summarize(store, pid, out_id, variant))
+
+
+def tool_analyze_music_track(args: dict) -> dict:
+    store = _get_store()
+    root = store.resolve_project_root(args["projectId"])
+    ap = resolve_project_path(root, args["audioPath"])
+    profile = analyze_music_profile(
+        ap,
+        target_bpm=float(args.get("targetBpm", 112.0)),
+        auto_skip_silence=bool(args.get("autoSkipSilence", True)),
+    )
+    return _text_res(profile)
+
+
+def tool_set_audio_track(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    prev = store.load_timeline(pid, tid)
+    track_key = {"vo": "a1_voiceover", "sfx": "a2_sfx", "music": "a3_music"}.get(args["track"])
+    if not track_key:
+        raise ValueError("track skal være 'vo', 'sfx' eller 'music'.")
+    aclip = AudioClip.model_validate(args["clip"]).model_dump()
+    data = prev.model_dump()
+    items = data[track_key]
+    idx_pos = next((i for i, x in enumerate(items) if x["id"] == aclip["id"]), None)
+    if idx_pos is not None:
+        items[idx_pos] = aclip
+    else:
+        items.append(aclip)
+    new_tl = Timeline.model_validate(data)
+    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+
+
+def tool_auto_duck_music(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    prev = store.load_timeline(pid, tid)
+    if not prev.a3_music:
+        raise ValueError(f"Tidslinje '{tid}' har ingen A3-musikspor at ducke.")
+    windows = [tuple(w) for w in args["windows"]] if args.get("windows") else None
+    kfs = generate_auto_duck_keyframes(
+        prev,
+        duck_db=float(args.get("duckDb", -5.5)),
+        ramp_sec=float(args.get("rampSec", 0.35)),
+        windows=windows,
+    )
+    data = prev.model_dump()
+    target_id = args.get("musicId")
+    for m in data["a3_music"]:
+        if target_id is None or m["id"] == target_id:
+            m["volume_keyframes"] = [k.model_dump() for k in kfs]
+    new_tl = Timeline.model_validate(data)
+    res = _save_and_summarize(store, pid, tid, new_tl, prev)
+    res["keyframes_count"] = len(kfs)
+    return _text_res(res)
+
+
+def tool_add_title_card(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    prev = store.load_timeline(pid, tid)
+    card = TitleCard.model_validate(args["card"]).model_dump()
+    data = prev.model_dump()
+    pos = next((i for i, c in enumerate(data["v2_titles"]) if c["id"] == card["id"]), None)
+    if pos is not None:
+        data["v2_titles"][pos] = card
+    else:
+        data["v2_titles"].append(card)
+    new_tl = Timeline.model_validate(data)
+    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+
+
+def tool_inspect_cut_strip(args: dict) -> dict:
+    store = _get_store()
+    pid = args["projectId"]
+    root = store.resolve_project_root(pid)
+    idx = store.load_index(pid)
+    clip = idx.by_id().get(args["clipId"])
+    if clip is None:
+        raise KeyError(f"Ukendt clip_id: '{args['clipId']}'")
+    crop = CropBox.model_validate(args["crop"]) if args.get("crop") else None
+    center = float(args["centerSec"])
+    step = float(args.get("stepSec", 0.16))
+    count = min(16, max(1, int(args.get("count", 12))))
+    im = render_strip_image(clip, root, center_sec=center, step_sec=step, count=count, crop=crop)
+    return _img_res(im, f"Cut-stribe for '{clip.clip_id}' omkring {center:.2f}s (step {step:.2f}s)")
+
+
+def tool_compare_cut_transition(args: dict) -> dict:
+    store = _get_store()
+    pid = args["projectId"]
+    root = store.resolve_project_root(pid)
+    clips_map = store.load_index(pid).by_id()
+    ca = clips_map.get(args["clipA"])
+    cb = clips_map.get(args["clipB"])
+    if ca is None or cb is None:
+        raise KeyError("clipA eller clipB ikke fundet i clips_index.")
+    im = render_compare_image(
+        ca, float(args["timeA"]), cb, float(args["timeB"]), root,
+        crop_a=CropBox.model_validate(args["cropA"]) if args.get("cropA") else None,
+        crop_b=CropBox.model_validate(args["cropB"]) if args.get("cropB") else None,
+    )
+    return _img_res(im, f"Overgang OUT {ca.clip_id}@{args['timeA']:.2f}s -> IN {cb.clip_id}@{args['timeB']:.2f}s")
+
+
+def tool_render_timeline_storyboard(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    root = store.resolve_project_root(pid)
+    tl = store.load_timeline(pid, tid)
+    idx = store.load_index(pid)
+    im = render_timeline_storyboard_image(
+        tl, idx, root,
+        max_thumbs=int(args.get("maxThumbs", 24)),
+        cols=int(args.get("cols", 4)),
+    )
+    return _img_res(im, f"Storyboard for '{tid}' ({len(tl.v1_segments)} klip, {tl.total_duration_sec:.2f}s)")
+
+
+def tool_extract_frame_anchor(args: dict) -> dict:
+    store = _get_store()
+    pid = args["projectId"]
+    root = store.resolve_project_root(pid)
+    clip = store.load_index(pid).by_id().get(args["clipId"])
+    if clip is None:
+        raise KeyError(f"Ukendt clip_id: '{args['clipId']}'")
+    t = float(args.get("timeSec", 0.0))
+    out_p = None
+    if args.get("outRelPath"):
+        out_p = safe_subpath(root, args["outRelPath"])
+        store.assert_writable(pid, out_p, is_edit=False)
+    im, info = extract_frame_anchor(clip, t, root, out_path=out_p)
+    return _img_res(im, json.dumps(info, ensure_ascii=False, indent=2))
+
+
+def tool_build_interview_cut(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    prev = store.load_timeline(pid, tid)
+    idx = store.load_index(pid)
+    segs = build_interview_segments(
+        idx,
+        selections=args["selections"],
+        fps=prev.fps,
+        j_cut_sec=float(args.get("jCutSec", -0.35)),
+        layout_mode=args.get("layoutMode", "postcard"),
+        scene_name=args.get("sceneName", "Interview"),
+    )
+    data = prev.model_dump()
+    if args.get("append", True):
+        data["v1_segments"].extend(s.model_dump() for s in segs)
+    else:
+        data["v1_segments"] = [s.model_dump() for s in segs]
+    new_tl = Timeline.model_validate(data)
+    res = _save_and_summarize(store, pid, tid, new_tl, prev)
+    res["added_interview_segments"] = [s.id for s in segs]
+    return _text_res(res)
+
+
+def tool_track_video_point(args: dict) -> dict:
+    store = _get_store()
+    root = store.resolve_project_root(args["projectId"])
+    clip = store.load_index(args["projectId"]).by_id().get(args["clipId"])
+    if clip is None:
+        raise KeyError(f"Ukendt clip_id: '{args['clipId']}'")
+    vp = resolve_project_path(root, clip.proxy_path or clip.source_path)
+    res = track_video_point(
+        vp,
+        x_norm=float(args["xNorm"]),
+        y_norm=float(args["yNorm"]),
+        fps=int(args.get("fps", 12)),
+        max_frames=int(args.get("maxFrames", 120)),
+    )
+    return _text_res(res)
+
+
+def tool_build_freeze_sketch(args: dict) -> dict:
+    store = _get_store()
+    pid = args["projectId"]
+    root = store.resolve_project_root(pid)
+    clip = store.load_index(pid).by_id().get(args["clipId"])
+    if clip is None:
+        raise KeyError(f"Ukendt clip_id: '{args['clipId']}'")
+    vp = resolve_project_path(root, clip.source_path)
+    out_rel = args.get("outRelPath") or f"processed/freeze_sketch/{slugify(clip.clip_id)}_{int(float(args['atSec'])*100)}.mp4"
+    out_p = safe_subpath(root, out_rel)
+    store.assert_writable(pid, out_p, is_edit=False)
+    build_freeze_sketch_clip(
+        vp,
+        at_sec=float(args["atSec"]),
+        hold_sec=float(args.get("holdSec", 2.0)),
+        out_mp4=out_p,
+        caption=args.get("caption"),
+    )
+    return _text_res({"ok": True, "out_path": str(out_p), "relative_path": out_rel})
+
+
+def tool_validate_timeline_qa(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    root = store.resolve_project_root(pid)
+    tl = store.load_timeline(pid, tid)
+    idx = store.load_index(pid)
+    sibling = store.load_timeline(pid, args["siblingTimelineId"]) if args.get("siblingTimelineId") else None
+    rep = validate_timeline_qa(tl, idx, root, timeline_id=tid, sibling_timeline=sibling)
+    return _text_res(rep.model_dump())
+
+
+def tool_undo_or_diff_timeline(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    action = args.get("action", "diff")
+    if action == "undo":
+        restored = store.undo_timeline(pid, tid)
+        return _text_res({"ok": True, "action": "undo", "timelineId": tid, "duration_sec": round(restored.total_duration_sec, 3), "segments": len(restored.v1_segments)})
+    other_id = args.get("otherTimelineId") or tid
+    tl_a = store.load_timeline(pid, tid)
+    tl_b = store.load_timeline(pid, other_id)
+    return _text_res(store.diff_timelines(tl_a, tl_b, tid, other_id).model_dump())
+
+
+def tool_render_timeline(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    root = store.resolve_project_root(pid)
+    tl = store.load_timeline(pid, tid)
+    idx = store.load_index(pid)
+    out_p = safe_subpath(root, "exports", f"{slugify(tid)}.mp4")
+    store.assert_writable(pid, out_p, is_edit=False)
+    res = render_timeline(
+        tl, idx, root, out_p,
+        use_originals=bool(args.get("useOriginals", False)),
+        use_cache=bool(args.get("useCache", True)),
+        workers=int(args.get("workers", 2)),
+    )
+    return _text_res(res.model_dump())
+
+
+def tool_export_interchange(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    root = store.resolve_project_root(pid)
+    tl = store.load_timeline(pid, tid)
+    idx = store.load_index(pid)
+    fmt = args.get("format", "both")
+    written: dict[str, str] = {}
+    if fmt in ("fcpxml", "both"):
+        xml_p = safe_subpath(root, "exports", f"{slugify(tid)}.fcpxml")
+        store.assert_writable(pid, xml_p, is_edit=False)
+        export_fcpxml(tl, idx, root, xml_p)
+        written["fcpxml"] = str(xml_p)
+    if fmt in ("otio", "both"):
+        otio_p = safe_subpath(root, "exports", f"{slugify(tid)}.otio")
+        store.assert_writable(pid, otio_p, is_edit=False)
+        export_otio(tl, idx, root, otio_p)
+        written["otio"] = str(otio_p)
+    return _text_res({"ok": True, "exports": written})
+
+
+# ---------- MCP værktøjs-katalog (31 tools) ----------
+TOOLS = [
+    ("list_projects", "Vis alle lokale og eksternt monterede CutStudio-projekter.", {"type": "object", "properties": {}}, tool_list_projects),
+    ("create_project", "Opret nyt projekt eller registrér ekstern projektmappe (f.eks. bryllupsvideo).", {
+        "type": "object", "required": ["name"], "properties": {
+            "name": {"type": "string"}, "projectId": {"type": "string"}, "externalPath": {"type": "string"},
+            "description": {"type": "string"}, "fps": {"type": "number"}, "aspect": {"type": "string", "enum": ["16:9", "9:16"]}, "readOnlyEdits": {"type": "boolean"},
+        }}, tool_create_project),
+    ("get_project_state", "Hent projektkonfiguration, antal råklip og alle tidslinjer.", {
+        "type": "object", "required": ["projectId"], "properties": {"projectId": {"type": "string"}}}, tool_get_project_state),
+    ("ingest_media", "Kør lokal ingest af raw/ (ffprobe, proxies, lydtoppe, shot-detect, valgfri Whisper/Gemini).", {
+        "type": "object", "required": ["projectId"], "properties": {
+            "projectId": {"type": "string"}, "subdir": {"type": "string"}, "merge": {"type": "boolean"},
+            "skipWhisper": {"type": "boolean"}, "skipGemini": {"type": "boolean"}, "detectShots": {"type": "boolean"}, "forceProxy": {"type": "boolean"},
+        }}, tool_ingest_media),
+    ("search_clips", "Søg multimodalt i indekserede klip efter tekst, transskription, tags, orientering eller lydtoppe.", {
+        "type": "object", "required": ["projectId"], "properties": {
+            "projectId": {"type": "string"}, "query": {"type": "string"}, "orientation": {"type": "string"},
+            "mediaType": {"type": "string"}, "minDuration": {"type": "number"}, "maxDuration": {"type": "number"},
+            "hasAudio": {"type": "boolean"}, "minPeaks": {"type": "integer"}, "limit": {"type": "integer"},
+        }}, tool_search_clips),
+    ("list_timelines", "List alle tidslinje-versioner i et projekt inkl. eksportstatus.", {
+        "type": "object", "required": ["projectId"], "properties": {"projectId": {"type": "string"}}}, tool_list_timelines),
+    ("get_timeline", "Hent komplet Timeline IR + beregnede start/slut-tidskoder på V1.", {
+        "type": "object", "required": ["projectId", "timelineId"], "properties": {"projectId": {"type": "string"}, "timelineId": {"type": "string"}}}, tool_get_timeline),
+    ("create_timeline", "Opret ny tom tidslinje (16:9 eller 9:16).", {
+        "type": "object", "required": ["projectId", "timelineId"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "name": {"type": "string"},
+            "version": {"type": "string"}, "aspect": {"type": "string", "enum": ["16:9", "9:16"]}, "fps": {"type": "number"}, "description": {"type": "string"},
+        }}, tool_create_timeline),
+    ("upsert_segment", "Indsæt eller opdatér et V1 VideoSegment med Pydantic-validering og automatisk snapshot.", {
+        "type": "object", "required": ["projectId", "timelineId", "segment"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "segment": {"type": "object"}, "insertAt": {"type": "integer"},
+        }}, tool_upsert_segment),
+    ("trim_segment", "Justér in/out, hastighed, J/L-cut offsets, layout eller lyd-gain på ét segment.", {
+        "type": "object", "required": ["projectId", "timelineId", "segmentId"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "segmentId": {"type": "string"},
+            "inSec": {"type": "number"}, "outSec": {"type": "number"}, "speed": {"type": "number"},
+            "layoutMode": {"type": "string"}, "audioGainDb": {"type": "number"}, "audioInOffset": {"type": "number"},
+            "audioOutOffset": {"type": "number"}, "transitionIn": {"type": "string"}, "note": {"type": "string"},
+        }}, tool_trim_segment),
+    ("split_segment", "Split ét V1-segment i to præcist ved tidslinje-tidspunktet atTimelineSec.", {
+        "type": "object", "required": ["projectId", "timelineId", "segmentId", "atTimelineSec"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "segmentId": {"type": "string"}, "atTimelineSec": {"type": "number"},
+        }}, tool_split_segment),
+    ("reorder_segments", "Skift rækkefølge af alle V1-segmenter via ordnet liste af segmentIds.", {
+        "type": "object", "required": ["projectId", "timelineId", "segmentIds"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "segmentIds": {"type": "array", "items": {"type": "string"}},
+        }}, tool_reorder_segments),
+    ("delete_segment", "Fjern et V1-segment fra tidslinjen (bevarer snapshot til undo).", {
+        "type": "object", "required": ["projectId", "timelineId", "segmentId"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "segmentId": {"type": "string"},
+        }}, tool_delete_segment),
+    ("apply_edit_preset", f"Anvend stil-preset ({', '.join(EDIT_PRESETS)}) på hele eller dele af tidslinjen.", {
+        "type": "object", "required": ["projectId", "timelineId", "preset"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "preset": {"type": "string", "enum": list(EDIT_PRESETS)},
+            "segmentIds": {"type": "array", "items": {"type": "string"}},
+        }}, tool_apply_edit_preset),
+    ("assemble_timelines", "Saml flere godkendte scenetidslinjer til én samlet master-tidslinje med SFX- & titel-offset.", {
+        "type": "object", "required": ["projectId", "outTimelineId", "scenes"], "properties": {
+            "projectId": {"type": "string"}, "outTimelineId": {"type": "string"}, "scenes": {"type": "array"},
+            "name": {"type": "string"}, "version": {"type": "string"}, "aspect": {"type": "string", "enum": ["16:9", "9:16"]},
+            "description": {"type": "string"}, "lookLut": {"type": "string"}, "filmGrain": {"type": "number"}, "musicClip": {"type": "object"},
+        }}, tool_assemble_timelines),
+    ("clone_aspect_variant", "Konvertér en tidslinje mellem 16:9 og 9:16 med automatisk layout-tilpasning.", {
+        "type": "object", "required": ["projectId", "sourceTimelineId", "outTimelineId", "targetAspect"], "properties": {
+            "projectId": {"type": "string"}, "sourceTimelineId": {"type": "string"}, "outTimelineId": {"type": "string"},
+            "targetAspect": {"type": "string", "enum": ["16:9", "9:16"]}, "version": {"type": "string"},
+        }}, tool_clone_aspect_variant),
+    ("analyze_music_track", "Mål indledende stilhed, BPM, beat-grid, bars, stærke accenter og 2s RMS-kurve i lydfil.", {
+        "type": "object", "required": ["projectId", "audioPath"], "properties": {
+            "projectId": {"type": "string"}, "audioPath": {"type": "string"}, "targetBpm": {"type": "number"}, "autoSkipSilence": {"type": "boolean"},
+        }}, tool_analyze_music_track),
+    ("set_audio_track", "Tilføj/opdatér lydklip på A1 (vo), A2 (sfx — også 'preset:whoosh' m.fl.) eller A3 (music).", {
+        "type": "object", "required": ["projectId", "timelineId", "track", "clip"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "track": {"type": "string", "enum": ["vo", "sfx", "music"]}, "clip": {"type": "object"},
+        }}, tool_set_audio_track),
+    ("auto_duck_music", "Beregn automatisk bløde volume_keyframes på A3-musik over voiceover, boosted reallyd eller vinduer.", {
+        "type": "object", "required": ["projectId", "timelineId"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "musicId": {"type": "string"},
+            "duckDb": {"type": "number"}, "rampSec": {"type": "number"}, "windows": {"type": "array"},
+        }}, tool_auto_duck_music),
+    ("add_title_card", "Tilføj eller opdatér V2-titelkort (kapitel- eller overlay-tekst).", {
+        "type": "object", "required": ["projectId", "timelineId", "card"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "card": {"type": "object"},
+        }}, tool_add_title_card),
+    ("inspect_cut_strip", "Render 12-frame kontaktark omkring tidspunkt (returnerer inline PNG til visuel inspektion).", {
+        "type": "object", "required": ["projectId", "clipId", "centerSec"], "properties": {
+            "projectId": {"type": "string"}, "clipId": {"type": "string"}, "centerSec": {"type": "number"},
+            "stepSec": {"type": "number"}, "count": {"type": "integer"}, "crop": {"type": "object"},
+        }}, tool_inspect_cut_strip),
+    ("compare_cut_transition", "Sidestil udgangsframe A og indgangsframe B i inline PNG til match-cut vurdering.", {
+        "type": "object", "required": ["projectId", "clipA", "timeA", "clipB", "timeB"], "properties": {
+            "projectId": {"type": "string"}, "clipA": {"type": "string"}, "timeA": {"type": "number"},
+            "clipB": {"type": "string"}, "timeB": {"type": "number"}, "cropA": {"type": "object"}, "cropB": {"type": "object"},
+        }}, tool_compare_cut_transition),
+    ("render_timeline_storyboard", "Render visuelt storyboard-kontaktark af hele tidslinjen (inline PNG).", {
+        "type": "object", "required": ["projectId", "timelineId"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "maxThumbs": {"type": "integer"}, "cols": {"type": "integer"},
+        }}, tool_render_timeline_storyboard),
+    ("extract_frame_anchor", "Udtræk reference-frame (inline PNG) + farvepalet/lysprofil til match cut eller Google Flow.", {
+        "type": "object", "required": ["projectId", "clipId"], "properties": {
+            "projectId": {"type": "string"}, "clipId": {"type": "string"}, "timeSec": {"type": "number"}, "outRelPath": {"type": "string"},
+        }}, tool_extract_frame_anchor),
+    ("build_interview_cut", "Byg stramme J-cut interview-segmenter ud fra Whisper-transskription eller tidsspand.", {
+        "type": "object", "required": ["projectId", "timelineId", "selections"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "selections": {"type": "array"},
+            "jCutSec": {"type": "number"}, "layoutMode": {"type": "string"}, "sceneName": {"type": "string"}, "append": {"type": "boolean"},
+        }}, tool_build_interview_cut),
+    ("track_video_point", "Track et punkt i real-life video (2D NCC) og returnér motion-keyframes.", {
+        "type": "object", "required": ["projectId", "clipId", "xNorm", "yNorm"], "properties": {
+            "projectId": {"type": "string"}, "clipId": {"type": "string"}, "xNorm": {"type": "number"}, "yNorm": {"type": "number"},
+            "fps": {"type": "integer"}, "maxFrames": {"type": "integer"},
+        }}, tool_track_video_point),
+    ("build_freeze_sketch", "Skab en akvarel/blæk Freeze-Sketch MP4 fra en valgt videoramme klar som video_override.", {
+        "type": "object", "required": ["projectId", "clipId", "atSec"], "properties": {
+            "projectId": {"type": "string"}, "clipId": {"type": "string"}, "atSec": {"type": "number"},
+            "holdSec": {"type": "number"}, "caption": {"type": "string"}, "outRelPath": {"type": "string"},
+        }}, tool_build_freeze_sketch),
+    ("validate_timeline_qa", "Kør pre-render QA-gate (manglende filer, jump-cuts, Safe Zones, indledende musikstilhed, paritet).", {
+        "type": "object", "required": ["projectId", "timelineId"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "siblingTimelineId": {"type": "string"},
+        }}, tool_validate_timeline_qa),
+    ("undo_or_diff_timeline", "Fortryd seneste ændring via snapshot ('undo') eller sammenlign to tidslinjer ('diff').", {
+        "type": "object", "required": ["projectId", "timelineId"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "action": {"type": "string", "enum": ["diff", "undo"]},
+            "otherTimelineId": {"type": "string"},
+        }}, tool_undo_or_diff_timeline),
+    ("render_timeline", "Render tidslinje til 25 fps H.264 MP4 med content-addressed segment-cache og parallel eksekvering.", {
+        "type": "object", "required": ["projectId", "timelineId"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "useOriginals": {"type": "boolean"},
+            "useCache": {"type": "boolean"}, "workers": {"type": "integer"},
+        }}, tool_render_timeline),
+    ("export_interchange", "Eksportér tidslinje til FCPXML 1.10 (DaVinci Resolve m/volume-keyframes & markers) og OpenTimelineIO (.otio).", {
+        "type": "object", "required": ["projectId", "timelineId"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "format": {"type": "string", "enum": ["fcpxml", "otio", "both"]},
+        }}, tool_export_interchange),
+]
+
+TOOL_MAP = {name: fn for name, _, _, fn in TOOLS}
+
+
+def _send(msg: dict) -> None:
+    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def handle_request(req: dict) -> dict | None:
+    mid = req.get("id")
+    method = req.get("method", "")
+    params = req.get("params") or {}
+
+    if method == "notifications/initialized" or mid is None:
+        return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": mid, "result": {}}
+    if method == "initialize":
+        proto = params.get("protocolVersion") or "2024-11-05"
+        return {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": proto,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "cutstudio", "version": "1.0.0"},
+            },
+        }
+    if method == "tools/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "tools": [{"name": n, "description": d, "inputSchema": s} for n, d, s, _ in TOOLS]
+            },
+        }
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        fn = TOOL_MAP.get(name)
+        if not fn:
+            return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Ukendt værktøj: {name}"}}
+        try:
+            res = fn(args)
+            return {"jsonrpc": "2.0", "id": mid, "result": res}
+        except Exception as e:
+            return {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {"isError": True, "content": [{"type": "text", "text": f"Fejl: {e}"}]},
+            }
+    return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Ukendt metode: {method}"}}
+
+
+def main() -> None:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as e:
+            _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(e)}})
+            continue
+        resp = handle_request(req)
+        if resp is not None:
+            _send(resp)
+
+
+if __name__ == "__main__":
+    main()

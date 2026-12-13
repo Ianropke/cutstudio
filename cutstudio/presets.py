@@ -1,0 +1,179 @@
+"""Redigerings-presets, generisk scene-samler og automatisk 16:9 <-> 9:16 variant-generator."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from cutstudio.project_store import ProjectStore
+from cutstudio.schema import (
+    AudioClip,
+    Timeline,
+    VideoSegment,
+    quantize_to_fps,
+)
+
+EDIT_PRESETS: dict[str, dict] = {
+    "wes_anderson_postcard": {
+        "layout_mode": "postcard",
+        "bg_color": "#F4EFE6",
+        "transition_in": "cut",
+    },
+    "widescreen_cinematic": {
+        "layout_mode": "fill",
+        "transition_in": "cut",
+    },
+    "hard_match_cut": {
+        "transition_in": "cut",
+        "transition_duration_sec": 0.24,
+        "transition_note": "1-frame hard match cut",
+    },
+    "interview_j_cut": {
+        "use_source_audio": True,
+        "audio_in_offset": -0.35,
+        "audio_out_offset": 0.20,
+        "transition_in": "cut",
+    },
+    "slowmo_40pct": {
+        "speed": 0.4167,
+        "optical_flow": False,
+    },
+    "optical_flow_25pct": {
+        "speed": 0.25,
+        "optical_flow": True,
+    },
+}
+
+
+def apply_edit_preset(
+    timeline: Timeline,
+    preset: str,
+    segment_ids: list[str] | None = None,
+) -> tuple[Timeline, list[str]]:
+    if preset not in EDIT_PRESETS:
+        raise ValueError(f"Ukendt preset '{preset}'. Vælg mellem: {', '.join(EDIT_PRESETS)}")
+    patch = EDIT_PRESETS[preset]
+    targets = set(segment_ids) if segment_ids else None
+    updated_ids: list[str] = []
+    new_segs: list[VideoSegment] = []
+
+    for seg in timeline.v1_segments:
+        if targets is None or seg.id in targets:
+            data = seg.model_dump()
+            data.update(patch)
+            new_segs.append(VideoSegment.model_validate(data))
+            updated_ids.append(seg.id)
+        else:
+            new_segs.append(seg)
+
+    tl_data = timeline.model_dump()
+    tl_data["v1_segments"] = [s.model_dump() for s in new_segs]
+    return Timeline.model_validate(tl_data), updated_ids
+
+
+def assemble_timelines(
+    project_store: ProjectStore,
+    project_id: str,
+    scene_specs: list[dict],
+    name: str,
+    version: str,
+    description: str,
+    aspect_ratio: Literal["16:9", "9:16"] = "16:9",
+    look_lut: str | None = None,
+    film_grain: float = 0.0,
+    music_clip: AudioClip | None = None,
+) -> Timeline:
+    """Generisk samler der kæder flere del-tidslinjer sammen med eksakt SFX/V2/A1/A3 offset."""
+    cfg = project_store.get_config(project_id)
+    fps = cfg.default_fps or 25.0
+    width, height = (1920, 1080) if aspect_ratio == "16:9" else (1080, 1920)
+    all_v1: list[VideoSegment] = []
+    all_v2 = []
+    all_a1: list[AudioClip] = []
+    all_a2: list[AudioClip] = []
+    all_a3: list[AudioClip] = []
+    all_markers = []
+
+    cursor = 0.0
+    for spec in scene_specs:
+        prefix = str(spec["prefix"])
+        tl_id = str(spec["timeline_id"])
+        force_layout = spec.get("layout_mode")
+        tl = project_store.load_timeline(project_id, tl_id)
+        scene_dur = quantize_to_fps(tl.total_duration_sec, fps)
+
+        for seg in tl.v1_segments:
+            data = seg.model_dump()
+            data["id"] = f"{prefix}__{seg.id}"
+            if force_layout is not None:
+                data["layout_mode"] = force_layout
+            all_v1.append(VideoSegment.model_validate(data))
+
+        for card in tl.v2_titles:
+            cdata = card.model_dump()
+            cdata["id"] = f"{prefix}__{card.id}"
+            cdata["start_sec"] = quantize_to_fps(cursor + card.start_sec, fps)
+            all_v2.append(type(card).model_validate(cdata))
+
+        for m in tl.markers:
+            mdata = m.model_dump()
+            mdata["id"] = f"{prefix}__{m.id}"
+            mdata["time_sec"] = quantize_to_fps(cursor + m.time_sec, fps)
+            all_markers.append(type(m).model_validate(mdata))
+
+        for src_list, dst_list in ((tl.a1_voiceover, all_a1), (tl.a2_sfx, all_a2), (tl.a3_music, all_a3)):
+            for aclip in src_list:
+                adata = aclip.model_dump()
+                adata["id"] = f"{prefix}__{aclip.id}"
+                adata["timeline_start_sec"] = quantize_to_fps(cursor + aclip.timeline_start_sec, fps)
+                dst_list.append(AudioClip.model_validate(adata))
+
+        cursor = quantize_to_fps(cursor + scene_dur, fps)
+
+    if music_clip is not None:
+        all_a3.append(music_clip)
+
+    return Timeline(
+        name=name,
+        version=version,
+        description=description,
+        fps=fps,
+        aspect_ratio=aspect_ratio,
+        width=width,
+        height=height,
+        look_lut=look_lut if look_lut is not None else cfg.default_lut,
+        film_grain=film_grain,
+        default_stabilize=False,
+        v1_segments=all_v1,
+        v2_titles=all_v2,
+        a1_voiceover=all_a1,
+        a2_sfx=all_a2,
+        a3_music=all_a3,
+        markers=all_markers,
+    )
+
+
+def clone_aspect_variant(
+    timeline: Timeline,
+    target_aspect: Literal["16:9", "9:16"],
+    new_name: str | None = None,
+    new_version: str | None = None,
+) -> Timeline:
+    """Konvertér 16:9 <-> 9:16 med automatisk tilpasning af diptykon/triptykon & dimensioner."""
+    data = timeline.model_dump()
+    data["aspect_ratio"] = target_aspect
+    data["width"], data["height"] = (1080, 1920) if target_aspect == "9:16" else (1920, 1080)
+    if new_name:
+        data["name"] = new_name
+    elif target_aspect == "9:16" and not data["name"].endswith("_9x16"):
+        data["name"] = f"{data['name']}_9x16"
+    elif target_aspect == "16:9" and data["name"].endswith("_9x16"):
+        data["name"] = data["name"][:-5]
+    if new_version:
+        data["version"] = new_version
+
+    for seg in data["v1_segments"]:
+        if target_aspect == "9:16" and seg.get("layout_mode") in ("diptych", "triptych"):
+            seg["layout_mode"] = "postcard"
+            seg["companion_panels"] = []
+
+    return Timeline.model_validate(data)

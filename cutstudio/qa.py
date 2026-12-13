@@ -1,0 +1,232 @@
+"""Pre-render kvalitetskontrol (QA-gate) før render og eksport i CutStudio."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from cutstudio.beats import detect_leading_silence
+from cutstudio.inspect import resolve_project_path
+from cutstudio.schema import (
+    ClipsIndex,
+    QAIssue,
+    QAReport,
+    Timeline,
+    validate_timeline_against_index,
+)
+
+
+def validate_timeline_qa(
+    timeline: Timeline,
+    index: ClipsIndex,
+    project_root: Path,
+    timeline_id: str | None = None,
+    sibling_timeline: Timeline | None = None,
+    check_music_silence: bool = True,
+) -> QAReport:
+    """Kør fuld redaktionel & teknisk QA på tidslinjen (mangler, jump-cuts, Safe Zones, stilhed, lyd)."""
+    issues: list[QAIssue] = []
+    tid = timeline_id or f"{timeline.name}_{timeline.version}"
+
+    for err in validate_timeline_against_index(timeline, index):
+        issues.append(QAIssue(severity="error", code="index_validation", message=err))
+
+    clips_map = index.by_id()
+    layout = timeline.computed_v1_layout()
+
+    # 1. Tjek eksistens af filer og video_override + flash frames + jump-cuts
+    prev_seg = None
+    prev_time = 0.0
+    for item in layout:
+        seg = item["segment"]
+        tl_start = float(item["timeline_start"])
+        tl_dur = float(item["timeline_duration"])
+        clip = clips_map.get(seg.clip_id)
+
+        if clip is not None:
+            src_p = resolve_project_path(project_root, clip.source_path)
+            if not src_p.exists():
+                issues.append(
+                    QAIssue(
+                        severity="error",
+                        code="missing_source_file",
+                        message=f"Råfil mangler for '{seg.id}': {src_p}",
+                        target_id=seg.id,
+                        time_sec=tl_start,
+                    )
+                )
+
+        if seg.video_override:
+            ov_p = resolve_project_path(project_root, seg.video_override)
+            if not ov_p.exists():
+                issues.append(
+                    QAIssue(
+                        severity="error",
+                        code="missing_video_override",
+                        message=f"video_override mangler for '{seg.id}': {ov_p}",
+                        target_id=seg.id,
+                        time_sec=tl_start,
+                    )
+                )
+
+        if tl_dur < 0.16:
+            issues.append(
+                QAIssue(
+                    severity="warning",
+                    code="flash_frame",
+                    message=f"Segment '{seg.id}' varer kun {tl_dur:.2f}s (< 4 frames ved 25 fps).",
+                    target_id=seg.id,
+                    time_sec=tl_start,
+                )
+            )
+
+        if seg.use_source_audio and seg.audio_gain_db > 12.0:
+            issues.append(
+                QAIssue(
+                    severity="warning",
+                    code="high_gain",
+                    message=f"Segment '{seg.id}' har høj lydforstærkning ({seg.audio_gain_db:+.1f} dB) — risiko for clipping.",
+                    target_id=seg.id,
+                    time_sec=tl_start,
+                )
+            )
+
+        if prev_seg is not None and prev_seg.clip_id == seg.clip_id:
+            zoom_diff = abs(prev_seg.zoom_end - seg.zoom_start)
+            if prev_seg.crop == seg.crop and zoom_diff < 0.08 and prev_seg.rotate_deg == seg.rotate_deg:
+                issues.append(
+                    QAIssue(
+                        severity="warning",
+                        code="jump_cut",
+                        message=f"Muligt utilsigtet jump-cut mellem '{prev_seg.id}' og '{seg.id}' (samme clip_id uden zoom/crop-skift).",
+                        target_id=seg.id,
+                        time_sec=tl_start,
+                    )
+                )
+        prev_seg = seg
+        prev_time = tl_start
+
+    # 2. V2 titelkort: læsehastighed & 9:16 safe zones
+    for card in timeline.v2_titles:
+        words = len([w for w in f"{card.title} {card.subtitle or ''}".split() if w.strip()])
+        wps = words / max(0.2, card.duration_sec)
+        if wps > 3.5 or card.duration_sec < 1.8:
+            issues.append(
+                QAIssue(
+                    severity="warning",
+                    code="reading_speed",
+                    message=f"Titelkort '{card.id}' har {words} ord på {card.duration_sec:.2f}s ({wps:.1f} ord/s) — anbefalet <= 3.5 ord/s og >= 1.8s.",
+                    target_id=card.id,
+                    time_sec=card.start_sec,
+                )
+            )
+        if timeline.aspect_ratio == "9:16" and card.transparent_overlay:
+            issues.append(
+                QAIssue(
+                    severity="warning",
+                    code="safe_zone",
+                    message=f"Overlay-titelkort '{card.id}' i 9:16 nederste tredjedel kan kollidere med Reels/Shorts UI-bund.",
+                    target_id=card.id,
+                    time_sec=card.start_sec,
+                )
+            )
+
+    # 3. Lydspor: manglende filer, clipping, auto-ducking og indledende musikstilhed
+    for aclip in [*timeline.a1_voiceover, *timeline.a2_sfx, *timeline.a3_music]:
+        if not aclip.source_path.startswith("preset:"):
+            ap = resolve_project_path(project_root, aclip.source_path)
+            if not ap.exists():
+                issues.append(
+                    QAIssue(
+                        severity="error",
+                        code="missing_audio_file",
+                        message=f"Lydfil mangler for '{aclip.id}': {ap}",
+                        target_id=aclip.id,
+                        time_sec=aclip.timeline_start_sec,
+                    )
+                )
+                continue
+        if aclip.gain_db > 12.0:
+            issues.append(
+                QAIssue(
+                    severity="warning",
+                    code="high_gain",
+                    message=f"Lydklip '{aclip.id}' har høj gain ({aclip.gain_db:+.1f} dB).",
+                    target_id=aclip.id,
+                    time_sec=aclip.timeline_start_sec,
+                )
+            )
+
+    if timeline.a1_voiceover and timeline.a3_music:
+        for mclip in timeline.a3_music:
+            if not mclip.volume_keyframes and timeline.auto_duck_music_db > -3.0:
+                issues.append(
+                    QAIssue(
+                        severity="warning",
+                        code="unducked_vo",
+                        message=f"Musikspor '{mclip.id}' mangler ducking-keyframes, og auto_duck_music_db ({timeline.auto_duck_music_db:.1f} dB) er svag.",
+                        target_id=mclip.id,
+                        time_sec=mclip.timeline_start_sec,
+                    )
+                )
+
+    if check_music_silence:
+        for mclip in timeline.a3_music:
+            if mclip.source_path.startswith("preset:"):
+                continue
+            mp = resolve_project_path(project_root, mclip.source_path)
+            if mp.exists() and mclip.in_sec < 0.25:
+                try:
+                    lead = detect_leading_silence(mp)
+                    if lead >= 1.0:
+                        issues.append(
+                            QAIssue(
+                                severity="warning",
+                                code="music_leading_silence",
+                                message=(
+                                    f"Musikspor '{mclip.id}' starter ved in_sec={mclip.in_sec:.2f}s, "
+                                    f"men første hørbare tone er målt til {lead:.2f}s. Overvej at flytte in_sec frem."
+                                ),
+                                target_id=mclip.id,
+                                time_sec=mclip.timeline_start_sec,
+                            )
+                        )
+                except Exception:
+                    pass
+
+    # 4. Eventuel 16:9 <-> 9:16 paritetskontrol
+    if sibling_timeline is not None:
+        dur_diff = abs(timeline.total_duration_sec - sibling_timeline.total_duration_sec)
+        if dur_diff > 0.5:
+            issues.append(
+                QAIssue(
+                    severity="warning",
+                    code="aspect_parity",
+                    message=(
+                        f"Varighedsafvigelse mellem {timeline.aspect_ratio} ({timeline.total_duration_sec:.2f}s) "
+                        f"og {sibling_timeline.aspect_ratio} ({sibling_timeline.total_duration_sec:.2f}s)."
+                    ),
+                )
+            )
+        if len(timeline.v1_segments) != len(sibling_timeline.v1_segments):
+            issues.append(
+                QAIssue(
+                    severity="warning",
+                    code="aspect_parity",
+                    message=(
+                        f"Antal V1-klip afviger mellem {timeline.aspect_ratio} ({len(timeline.v1_segments)}) "
+                        f"og {sibling_timeline.aspect_ratio} ({len(sibling_timeline.v1_segments)})."
+                    ),
+                )
+            )
+
+    err_n = sum(1 for i in issues if i.severity == "error")
+    warn_n = sum(1 for i in issues if i.severity == "warning")
+    info_n = sum(1 for i in issues if i.severity == "info")
+    return QAReport(
+        ok=(err_n == 0),
+        timeline_id=tid,
+        error_count=err_n,
+        warning_count=warn_n,
+        info_count=info_n,
+        issues=issues,
+    )
