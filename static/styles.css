@@ -287,8 +287,8 @@ select:focus, input:focus, textarea:focus {
 .check-row { flex-direction: row !important; align-items: center; gap: 8px !important; color: var(--ink) !important; }
 .sep { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-.insp-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.insp-header .mono-pill { max-width: 58%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.insp-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; min-width: 0; }
+.insp-header .mono-pill { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mono-pill, .tc-pill, .clip-pill {
   background: var(--surface-alt); border: 1px solid var(--border);
   padding: 2px 7px; border-radius: 6px; font-size: 11px;
