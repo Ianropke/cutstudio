@@ -1,0 +1,12 @@
+CUTSTUDIO — installation (Apple Silicon / macOS)
+
+1. Dobbeltklik "Installér CutStudio.command"
+   (første gang: højreklik → Åbn → Åbn, hvis Apple spørger om ukendt udvikler)
+2. CutStudio ligger nu i Programmer (find den i Launchpad / Spotlight / Dock).
+   Browseren åbner automatisk på http://127.0.0.1:8780
+   Cmd+Q på CutStudio-ikonet i Dock lukker serveren pænt ned.
+
+Dine data: ~/CutStudio (projects/, projects.json). Opdateringer overskriver aldrig dine projekter.
+Logfil:    ~/Library/Logs/CutStudio.log
+Krav til video-render: brew install ffmpeg-full
+MCP-opsætning (til AI-agent): uv run python ~/CutStudio/scripts/install_mcp.py --workspace "$HOME/CutStudio" --apply
