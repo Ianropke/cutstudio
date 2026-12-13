@@ -62,6 +62,7 @@ with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as z:
             p = os.path.join(d, f)
             arc = os.path.relpath(p, pkg_root)
             zi = zipfile.ZipInfo.from_file(p, arc)
+            zi.flag_bits |= 0x800
             zi.compress_type = zipfile.ZIP_DEFLATED
             is_exec = f.endswith(".command") or f in ("CutStudio", "server.py", "mcp_server.py") or os.access(p, os.X_OK)
             zi.external_attr = ((0o100755 if is_exec else 0o100644) << 16)
@@ -87,6 +88,7 @@ with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as z:
             p = os.path.join(d, f)
             arc = os.path.relpath(p, src_root)
             zi = zipfile.ZipInfo.from_file(p, arc)
+            zi.flag_bits |= 0x800
             zi.compress_type = zipfile.ZIP_DEFLATED
             is_exec = f.endswith(".command") or f in ("server.py", "mcp_server.py")
             zi.external_attr = ((0o100755 if is_exec else 0o100644) << 16)

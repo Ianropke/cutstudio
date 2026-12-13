@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""CutStudio Hybrid Browser Studio Server (127.0.0.1) med HTTP Range scrubbing, live QA, segment-edit & async cached render."""
+"""CutStudio v1.1 Hybrid Browser Studio Server (127.0.0.1) med smart sortering, live sync, lyd/titel-redigering & Finder-integration."""
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
+import importlib.util
 import json
 import mimetypes
 import os
 import re
+import subprocess
 import sys
 import threading
 import uuid
@@ -21,24 +24,107 @@ ROOT_DIR = Path(__file__).resolve().parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from cutstudio import __version__
+from cutstudio.audio_mix import generate_auto_duck_keyframes
 from cutstudio.beats import analyze_music_profile
 from cutstudio.cache import SegmentCache
 from cutstudio.exporters import export_fcpxml, export_otio
-from cutstudio.inspect import render_strip_image, resolve_project_path, to_png_bytes
+from cutstudio.ingest import ingest_directory
+from cutstudio.inspect import (
+    extract_frame_image,
+    render_strip_image,
+    resolve_clip_media,
+    resolve_project_path,
+    to_png_bytes,
+)
+from cutstudio.media_bin import get_ffmpeg_bin, has_filter
 from cutstudio.project_store import ProjectStore, atomic_write_text, safe_subpath, slugify
 from cutstudio.qa import validate_timeline_qa
 from cutstudio.renderer import render_timeline
-from cutstudio.schema import Timeline, VideoSegment, quantize_to_fps
+from cutstudio.schema import AudioClip, Timeline, TitleCard, VideoSegment, quantize_to_fps
 from cutstudio.search import search_clips
 
 STATIC_DIR = ROOT_DIR / "static"
 JOBS_LOCK = threading.Lock()
 JOBS: dict[str, dict] = {}
+AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".aac", ".flac"}
 
 
 def create_server_context(workspace_root: Path | None = None) -> ProjectStore:
     ws = (workspace_root or Path(os.environ.get("CUTSTUDIO_WORKSPACE") or ROOT_DIR)).resolve()
     return ProjectStore(ws)
+
+
+def _classify_timeline_group(stem: str, aspect: str) -> str:
+    low = stem.lower()
+    if "9x16" in low or aspect == "9:16":
+        return "9:16 Mobil"
+    if "trailer" in low or "master" in low:
+        return "Master"
+    return "Scener"
+
+
+def _bump_version_str(ver: str) -> str:
+    m = re.match(r"^(.*?)(\d+)$", ver.strip())
+    if not m:
+        return f"{ver}_v02"
+    prefix, num = m.group(1), int(m.group(2))
+    return f"{prefix}{num + 1:0{len(m.group(2))}d}"
+
+
+def compute_project_fingerprint(store: ProjectStore, project_id: str) -> str:
+    root = store.resolve_project_root(project_id)
+    h = hashlib.sha256()
+    if store.registry_file.exists():
+        st = store.registry_file.stat()
+        h.update(f"reg:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+    for sub in ("edits", "exports", "index"):
+        d = root / sub
+        if not d.exists():
+            continue
+        for p in sorted(d.glob("*")):
+            if p.name.startswith("."):
+                continue
+            try:
+                st = p.stat()
+                h.update(f"{sub}/{p.name}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8"))
+            except OSError:
+                continue
+    return h.hexdigest()[:16]
+
+
+def get_system_status(store: ProjectStore) -> dict:
+    mcp_cfg = Path.home() / ".gemini" / "config" / "mcp_config.json"
+    mcp_reg = False
+    mcp_cmd = None
+    mcp_ws = None
+    if mcp_cfg.exists():
+        try:
+            data = json.loads(mcp_cfg.read_text(encoding="utf-8"))
+            entry = (data.get("mcpServers") or {}).get("cutstudio")
+            if entry:
+                mcp_reg = True
+                mcp_cmd = entry.get("command")
+                mcp_ws = (entry.get("env") or {}).get("CUTSTUDIO_WORKSPACE")
+        except Exception:
+            pass
+
+    vision_paths = [ROOT_DIR / "bin" / "foreground_matte", store.workspace_root / "bin" / "foreground_matte"]
+    vision_ok = any(p.exists() and os.access(p, os.X_OK) for p in vision_paths)
+    return {
+        "version": __version__,
+        "workspace": str(store.workspace_root),
+        "app_root": str(ROOT_DIR),
+        "python": sys.executable,
+        "ffmpeg_bin": get_ffmpeg_bin(),
+        "has_ffmpeg_full": bool(has_filter("vidstabdetect") and has_filter("lut3d") and has_filter("zscale")),
+        "vision_matte": vision_ok,
+        "whisper_available": importlib.util.find_spec("mlx_whisper") is not None,
+        "mcp_registered": mcp_reg,
+        "mcp_command": mcp_cmd,
+        "mcp_workspace": mcp_ws,
+        "mcp_config_path": str(mcp_cfg),
+    }
 
 
 def collect_project_state(store: ProjectStore, project_id: str) -> dict:
@@ -57,7 +143,7 @@ def collect_project_state(store: ProjectStore, project_id: str) -> dict:
     edits_dir = root / "edits"
     exports_dir = root / "exports"
     if edits_dir.exists():
-        for tl_file in sorted(edits_dir.glob("*.json")):
+        for tl_file in edits_dir.glob("*.json"):
             if tl_file.name.startswith("feedback_") or tl_file.name.startswith("."):
                 continue
             try:
@@ -65,9 +151,12 @@ def collect_project_state(store: ProjectStore, project_id: str) -> dict:
             except Exception:
                 continue
             stem = tl_file.stem
+            tl_stat = tl_file.stat()
+            tl_mtime = tl_stat.st_mtime
             mp4 = exports_dir / f"{stem}.mp4"
             fcpxml = exports_dir / f"{stem}.fcpxml"
             otio = exports_dir / f"{stem}.otio"
+            needs_render = (not mp4.exists()) or (tl_mtime > mp4.stat().st_mtime + 0.5)
             fb_file = edits_dir / f"feedback_{stem}.json"
             fb_notes = []
             if fb_file.exists():
@@ -77,8 +166,13 @@ def collect_project_state(store: ProjectStore, project_id: str) -> dict:
                     pass
             hist_dir = edits_dir / ".history" / stem
             undo_count = len(list(hist_dir.glob("*.json"))) if hist_dir.exists() else 0
+            group = _classify_timeline_group(stem, tl.aspect_ratio)
             versions.append({
                 "id": stem,
+                "group": group,
+                "updated_at_ms": int(tl_mtime * 1000),
+                "_mtime_ns": tl_stat.st_mtime_ns,
+                "needs_render": needs_render,
                 "timeline_file": f"edits/{tl_file.name}",
                 "timeline": tl.model_dump(),
                 "total_duration_sec": round(tl.total_duration_sec, 3),
@@ -100,6 +194,17 @@ def collect_project_state(store: ProjectStore, project_id: str) -> dict:
                 "feedback": fb_notes,
             })
 
+    # Nyeste ændrede øverst (5s-vindue så parallel 16:9+9:16 samling altid sætter Master øverst, men hurtige redigeringer respekteres pr. nanosekund)
+    group_rank = {"Master": 0, "9:16 Mobil": 1, "Scener": 2}
+    versions.sort(
+        key=lambda v: (
+            -(int(v["_mtime_ns"]) // 5_000_000_000),
+            group_rank.get(v["group"], 9),
+            -int(v.pop("_mtime_ns", 0)),
+            v["id"],
+        )
+    )
+
     cache_stats = SegmentCache(root / ".segment_cache").stats() if (root / ".segment_cache").exists() else {"entries": 0, "size_mb": 0.0}
     return {
         "project": cfg.model_dump(),
@@ -107,6 +212,7 @@ def collect_project_state(store: ProjectStore, project_id: str) -> dict:
         "raw_files_count": raw_count,
         "indexed_clips_count": len(idx.clips),
         "cache": cache_stats,
+        "fingerprint": compute_project_fingerprint(store, project_id),
         "versions": versions,
     }
 
@@ -190,11 +296,24 @@ def make_handler(store: ProjectStore):
                     return
 
                 if path == "/api/health":
-                    self.send_json({"ok": True, "app": "CutStudio", "version": "1.0.0"})
+                    self.send_json({"ok": True, "app": "CutStudio", "version": __version__})
+                    return
+
+                if path == "/api/system":
+                    self.send_json(get_system_status(store))
                     return
 
                 if path == "/api/projects":
                     self.send_json({"projects": store.list_projects()})
+                    return
+
+                if path == "/api/fingerprint":
+                    projs = store.list_projects()
+                    pid = (qs.get("project") or [projs[0]["id"] if projs else ""])[0]
+                    if not pid:
+                        self.send_json({"project": None, "fingerprint": "empty"})
+                        return
+                    self.send_json({"project": pid, "fingerprint": compute_project_fingerprint(store, pid)})
                     return
 
                 if path == "/api/state":
@@ -206,6 +325,19 @@ def make_handler(store: ProjectStore):
                     state = collect_project_state(store, pid)
                     state["projects"] = projs
                     self.send_json(state)
+                    return
+
+                m_aud = re.fullmatch(r"/api/audio-files/([^/]+)", path)
+                if m_aud:
+                    pid = m_aud.group(1)
+                    root = store.resolve_project_root(pid)
+                    raw_dir = root / "raw"
+                    files: list[str] = []
+                    if raw_dir.exists():
+                        for p in sorted(raw_dir.rglob("*")):
+                            if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in AUDIO_EXTS:
+                                files.append(p.relative_to(root).as_posix())
+                    self.send_json({"files": files})
                     return
 
                 m_tl = re.fullmatch(r"/api/timeline/([^/]+)/([^/]+)", path)
@@ -230,8 +362,28 @@ def make_handler(store: ProjectStore):
                     idx = store.load_index(pid)
                     q = (qs.get("q") or [""])[0]
                     ori = (qs.get("orientation") or [None])[0]
-                    hits = search_clips(idx, query=q or None, orientation=ori or None, limit=50)
+                    hits = search_clips(idx, query=q or None, orientation=ori or None, limit=60)
                     self.send_json({"count": len(hits), "clips": hits})
+                    return
+
+                m_thumb = re.fullmatch(r"/api/thumb/([^/]+)/([^/]+)", path)
+                if m_thumb:
+                    pid, cid = m_thumb.group(1), m_thumb.group(2)
+                    root = store.resolve_project_root(pid)
+                    clip = store.load_index(pid).by_id().get(cid)
+                    if clip is None:
+                        self.send_error(HTTPStatus.NOT_FOUND, "Ukendt clip_id")
+                        return
+                    t_sec = float((qs.get("t") or [str(round(clip.duration_sec * 0.5, 2))])[0])
+                    cache_dir = root / ".segment_cache" / "thumbs"
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+                    key = hashlib.sha256(f"{cid}:{t_sec:.2f}".encode("utf-8")).hexdigest()[:16]
+                    jpg = cache_dir / f"{key}.jpg"
+                    if not jpg.exists():
+                        mpath = resolve_clip_media(clip, root, prefer_proxy=True)
+                        im = extract_frame_image(mpath, t_sec, max_w=180, media_type=clip.media_type)
+                        im.save(jpg, format="JPEG", quality=80)
+                    self.serve_file_with_range(jpg)
                     return
 
                 m_strip = re.fullmatch(r"/api/inspect/([^/]+)/strip", path)
@@ -271,7 +423,6 @@ def make_handler(store: ProjectStore):
                     self.serve_file_with_range(target)
                     return
 
-                # Statisk Studio UI
                 rel_ui = "index.html" if path == "/" else path.lstrip("/")
                 ui_target = safe_subpath(STATIC_DIR, rel_ui)
                 if not ui_target.exists() or not ui_target.is_file():
@@ -356,6 +507,112 @@ def make_handler(store: ProjectStore):
                     self.send_json({"ok": True, "project": cfg.model_dump()})
                     return
 
+                if path == "/api/system/register-mcp":
+                    from scripts.install_mcp import register_cutstudio_mcp
+
+                    cfg_p = Path.home() / ".gemini" / "config" / "mcp_config.json"
+                    _, entry = register_cutstudio_mcp(
+                        cfg_p,
+                        ROOT_DIR,
+                        workspace_dir=store.workspace_root,
+                        app_root=ROOT_DIR,
+                        apply=True,
+                    )
+                    self.send_json({"ok": True, "mcp_config_path": str(cfg_p), "entry": entry})
+                    return
+
+                if path == "/api/reveal":
+                    pid = body["project"]
+                    rel_p = body.get("rel_path") or "exports"
+                    root = store.resolve_project_root(pid)
+                    target = safe_subpath(root, rel_p)
+                    if not target.exists():
+                        raise FileNotFoundError(f"Sti findes ikke: {target}")
+                    if sys.platform == "darwin":
+                        cmd = ["open", "-R", str(target)] if target.is_file() else ["open", str(target)]
+                        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    self.send_json({"ok": True, "path": str(target)})
+                    return
+
+                m_create_tl = re.fullmatch(r"/api/timeline/([^/]+)/create", path)
+                if m_create_tl:
+                    pid = m_create_tl.group(1)
+                    clone_from = body.get("clone_from")
+                    if clone_from:
+                        src = store.load_timeline(pid, clone_from)
+                        new_ver = body.get("version") or _bump_version_str(src.version)
+                        new_id = slugify(body.get("timeline_id") or f"{src.name}_{new_ver}")
+                        if store.timeline_path(pid, new_id).exists():
+                            new_id = slugify(f"{new_id}_{dt.datetime.now().strftime('%H%M%S')}")
+                        new_tl = src.model_copy(update={"version": new_ver})
+                    else:
+                        cfg = store.get_config(pid)
+                        new_ver = body.get("version", "v01")
+                        name = slugify(body.get("name") or "ny_tidslinje")
+                        new_id = slugify(body.get("timeline_id") or f"{name}_{new_ver}")
+                        aspect = body.get("aspect", cfg.default_aspect)
+                        w, h = (1920, 1080) if aspect == "16:9" else (1080, 1920)
+                        new_tl = Timeline(
+                            name=name, version=new_ver, description=body.get("description", ""),
+                            fps=cfg.default_fps, aspect_ratio=aspect, width=w, height=h, look_lut=cfg.default_lut,
+                        )
+                    store.save_timeline(pid, new_id, new_tl, snapshot=False)
+                    self.send_json({"ok": True, "timeline_id": new_id})
+                    return
+
+                m_music = re.fullmatch(r"/api/timeline/([^/]+)/([^/]+)/music", path)
+                if m_music:
+                    pid, tid = m_music.group(1), m_music.group(2)
+                    tl = store.load_timeline(pid, tid)
+                    src_rel = str(body["source_path"])
+                    in_s = max(0.0, float(body.get("in_sec", 0.0)))
+                    gain_db = float(body.get("gain_db", -7.5))
+                    fade_in = float(body.get("fade_in_sec", 0.12))
+                    fade_out = float(body.get("fade_out_sec", 2.5))
+                    dur = max(1.0, tl.total_duration_sec)
+                    mclip = AudioClip(
+                        id=body.get("id") or "music_main",
+                        source_path=src_rel,
+                        timeline_start_sec=0.0,
+                        in_sec=in_s,
+                        out_sec=round(in_s + dur, 3),
+                        gain_db=gain_db,
+                        fade_in_sec=fade_in,
+                        fade_out_sec=fade_out,
+                    )
+                    data = tl.model_dump()
+                    data["a3_music"] = [mclip.model_dump()]
+                    new_tl = Timeline.model_validate(data)
+                    if body.get("auto_duck", False):
+                        kfs = generate_auto_duck_keyframes(new_tl, duck_db=float(body.get("duck_db", -5.5)))
+                        data["a3_music"][0]["volume_keyframes"] = [k.model_dump() for k in kfs]
+                        new_tl = Timeline.model_validate(data)
+                    store.save_timeline(pid, tid, new_tl, snapshot=True)
+                    self.send_json({"ok": True, "keyframes": len(new_tl.a3_music[0].volume_keyframes)})
+                    return
+
+                m_title = re.fullmatch(r"/api/timeline/([^/]+)/([^/]+)/title", path)
+                if m_title:
+                    pid, tid = m_title.group(1), m_title.group(2)
+                    tl = store.load_timeline(pid, tid)
+                    data = tl.model_dump()
+                    card_id = body.get("id") or f"title_{len(data['v2_titles']) + 1:02d}"
+                    card = TitleCard(
+                        id=card_id,
+                        start_sec=max(0.0, float(body.get("start_sec", 0.0))),
+                        duration_sec=max(0.4, float(body.get("duration_sec", 3.4))),
+                        title=str(body["title"]).strip(),
+                        subtitle=(str(body["subtitle"]).strip() if body.get("subtitle") else None),
+                        text_color=str(body.get("text_color") or "#6E5075"),
+                        bg_color=str(body.get("bg_color") or "#F4EFE6"),
+                        transparent_overlay=bool(body.get("transparent_overlay", True)),
+                    )
+                    data["v2_titles"].append(card.model_dump())
+                    new_tl = Timeline.model_validate(data)
+                    store.save_timeline(pid, tid, new_tl, snapshot=True)
+                    self.send_json({"ok": True, "card_id": card.id})
+                    return
+
                 m_trim = re.fullmatch(r"/api/timeline/([^/]+)/([^/]+)/segment/trim", path)
                 if m_trim:
                     pid, tid = m_trim.group(1), m_trim.group(2)
@@ -424,12 +681,9 @@ def make_handler(store: ProjectStore):
                     out_s = float(body.get("out_sec", min(clip.duration_sec, in_s + 3.0)))
                     new_id = body.get("id") or f"seg_{len(tl.v1_segments) + 1:02d}"
                     seg = VideoSegment(
-                        id=new_id,
-                        clip_id=clip.clip_id,
+                        id=new_id, clip_id=clip.clip_id,
                         scene=body.get("scene") or (clip.analysis.location or "Nyt klip"),
-                        in_sec=in_s,
-                        out_sec=out_s,
-                        layout_mode=body.get("layout_mode", "postcard"),
+                        in_sec=in_s, out_sec=out_s, layout_mode=body.get("layout_mode", "postcard"),
                     )
                     data = tl.model_dump()
                     data["v1_segments"].append(seg.model_dump())
@@ -443,6 +697,34 @@ def make_handler(store: ProjectStore):
                     pid, tid = m_undo.group(1), m_undo.group(2)
                     restored = store.undo_timeline(pid, tid)
                     self.send_json({"ok": True, "segments": len(restored.v1_segments), "total_duration_sec": restored.total_duration_sec})
+                    return
+
+                m_ingest = re.fullmatch(r"/api/ingest/([^/]+)", path)
+                if m_ingest:
+                    pid = m_ingest.group(1)
+                    root = store.resolve_project_root(pid)
+                    store.assert_writable(pid, root / "index" / "clips_index.json", is_edit=False)
+                    jid = uuid.uuid4().hex[:12]
+                    with JOBS_LOCK:
+                        JOBS[jid] = {"id": jid, "status": "running", "stage": "ingest", "done": 0, "total": 1, "message": "Scanner raw/ for nye optagelser...", "result": None, "error": None}
+
+                    def _bg_ingest() -> None:
+                        try:
+                            res_idx = ingest_directory(
+                                root / "raw", root / "proxies", root / "index" / "clips_index.json",
+                                processed_dir=root / "processed", merge=True,
+                                skip_whisper=bool(body.get("skip_whisper", True)),
+                                skip_gemini=bool(body.get("skip_gemini", True)),
+                                detect_shots=True,
+                            )
+                            with JOBS_LOCK:
+                                JOBS[jid].update({"status": "done", "done": 1, "message": f"Indekseret {len(res_idx.clips)} klip", "result": {"total_clips": len(res_idx.clips)}})
+                        except Exception as exc:
+                            with JOBS_LOCK:
+                                JOBS[jid].update({"status": "error", "error": str(exc), "message": f"Ingest-fejl: {exc}"})
+
+                    threading.Thread(target=_bg_ingest, daemon=True).start()
+                    self.send_json({"ok": True, "job_id": jid})
                     return
 
                 m_qa = re.fullmatch(r"/api/qa/([^/]+)/([^/]+)", path)
@@ -475,7 +757,7 @@ def make_handler(store: ProjectStore):
                     store.assert_writable(pid, xml_p, is_edit=False)
                     export_fcpxml(tl, idx, root, xml_p)
                     export_otio(tl, idx, root, otio_p)
-                    self.send_json({"ok": True, "fcpxml": str(xml_p), "otio": str(otio_p)})
+                    self.send_json({"ok": True, "fcpxml": str(xml_p), "otio": str(otio_p), "fcpxml_rel": f"exports/{xml_p.name}"})
                     return
 
                 m_render = re.fullmatch(r"/api/render/([^/]+)/([^/]+)", path)
@@ -514,11 +796,7 @@ def make_handler(store: ProjectStore):
                     fb_path = safe_subpath(root / "edits", f"feedback_{slugify(tid)}.json")
                     store.assert_writable(pid, fb_path, is_edit=True)
                     notes = list(body.get("notes", []))
-                    payload = {
-                        "version_id": tid,
-                        "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                        "notes": notes,
-                    }
+                    payload = {"version_id": tid, "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(), "notes": notes}
                     atomic_write_text(fb_path, json.dumps(payload, ensure_ascii=False, indent=2))
                     self.send_json({"ok": True, "file": str(fb_path), "count": len(notes)})
                     return
@@ -545,7 +823,7 @@ def main() -> None:
 
     store = create_server_context(args.workspace)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(store))
-    print(f"CutStudio Studio-UI kører på http://{args.host}:{args.port}/ (workspace: {store.workspace_root})")
+    print(f"CutStudio v{__version__} Studio-UI kører på http://{args.host}:{args.port}/ (workspace: {store.workspace_root})")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

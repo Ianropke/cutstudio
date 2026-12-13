@@ -21,28 +21,30 @@
       <div class="picker-inline">
         <label for="select-project">Projekt</label>
         <select id="select-project"></select>
+        <button type="button" id="btn-open-project-modal" class="btn btn-secondary" title="Opret nyt projekt eller montér mappe">+ Projekt</button>
       </div>
       <div class="stats" aria-label="Projektstatus">
         <div class="stat"><span class="stat-label">Råfiler</span><strong id="stat-raw">0</strong></div>
         <div class="stat"><span class="stat-label">Indekseret</span><strong id="stat-indexed">0</strong></div>
         <div class="stat"><span class="stat-label">Cache</span><strong id="stat-cache">0 MB</strong></div>
       </div>
+      <button type="button" id="btn-open-system-modal" class="btn btn-ghost" title="Systemtjek &amp; MCP-forbindelse">⚙ System</button>
     </div>
   </header>
 
   <main class="shell">
     <section id="empty-state" class="card empty-card hidden" aria-live="polite">
       <h2>Ingen aktive projekter eller tidslinjer endnu</h2>
-      <p>Opret et nyt projekt herunder, eller montér en eksisterende mappe via MCP (<code>create_project</code>).</p>
-      <form id="create-project-form" class="inline-form">
-        <input type="text" id="new-proj-name" placeholder="Projektnavn (f.eks. Sommer i Toscana)" required />
-        <input type="text" id="new-proj-ext" placeholder="Valgfri ekstern sti (f.eks. /Users/.../bryllupsvideo)" />
+      <p>Opret et nyt projekt herunder, eller montér en eksisterende projektmappe (f.eks. <code>/Users/.../bryllupsvideo</code>).</p>
+      <form id="empty-project-form" class="inline-form">
+        <input type="text" id="empty-proj-name" placeholder="Projektnavn (f.eks. Sommer i Toscana)" required />
+        <input type="text" id="empty-proj-ext" placeholder="Valgfri ekstern sti (lad stå tom for nyt projekt i ~/CutStudio)" />
         <button type="submit" class="btn btn-primary">Opret / Montér projekt</button>
       </form>
     </section>
 
     <div id="workspace" class="workspace hidden">
-      <!-- Venstre hovedspalte: Toolbar + Afspiller + Multi-track Tidslinje -->
+      <!-- Venstre hovedspalte -->
       <section class="main-col">
         <div class="card toolbar">
           <div class="toolbar-left">
@@ -50,6 +52,7 @@
               <label for="select-a">Version A</label>
               <select id="select-a"></select>
             </div>
+            <button type="button" id="btn-clone-version" class="btn btn-ghost" title="Klon aktiv tidslinje til ny version">+ Klon</button>
             <div class="picker-inline">
               <label for="select-b">Sammenlign (B)</label>
               <select id="select-b"><option value="">Ingen</option></select>
@@ -60,14 +63,16 @@
           </div>
 
           <div class="toolbar-right">
+            <span id="dirty-badge" class="warn-pill hidden" title="Tidslinjen har ændringer som endnu ikke er renderet til MP4">● Ikke renderet</span>
             <button type="button" id="btn-undo" class="btn btn-ghost" disabled title="Fortryd seneste tidslinjeændring">↶ Fortryd</button>
             <button type="button" id="btn-export" class="btn btn-secondary" title="Eksportér FCPXML 1.10 + OpenTimelineIO">Eksportér XML/OTIO</button>
+            <button type="button" id="btn-reveal-exports" class="btn btn-ghost" title="Åbn eksportmappen i Finder">Finder</button>
             <button type="button" id="btn-render" class="btn btn-accent" title="Hurtig render med segment-cache">▶ Hurtig Render</button>
           </div>
         </div>
 
         <div id="job-banner" class="card job-banner hidden" aria-live="polite">
-          <div class="job-text"><strong id="job-label">Renderer...</strong> <span id="job-msg"></span></div>
+          <div class="job-text"><strong id="job-label">Arbejder...</strong> <span id="job-msg"></span></div>
           <div class="progress-track"><div id="job-bar" class="progress-fill" style="width:0%"></div></div>
         </div>
 
@@ -86,12 +91,14 @@
 
           <div class="transport">
             <div class="transport-buttons">
-              <button type="button" id="btn-back-half" class="btn btn-ghost" title="Tilbage 0,5 s">−0,5s</button>
+              <button type="button" id="btn-back-half" class="btn btn-ghost" title="Tilbage 0,5 s (J)">−0,5s</button>
               <button type="button" id="btn-prev-frame" class="btn btn-ghost" title="Forrige frame (,)">◀ 1f</button>
-              <button type="button" id="btn-play" class="btn btn-primary" title="Afspil / Pause (Mellemrum)">Afspil</button>
+              <button type="button" id="btn-play" class="btn btn-primary" title="Afspil / Pause (Mellemrum / K)">Afspil</button>
               <button type="button" id="btn-next-frame" class="btn btn-ghost" title="Næste frame (.)">1f ▶</button>
               <button type="button" id="btn-fwd-half" class="btn btn-ghost" title="Frem 0,5 s">+0,5s</button>
-              <button type="button" id="btn-split" class="btn btn-secondary" title="Split valgt klip ved playhead (tast S)">✂ Split (S)</button>
+              <button type="button" id="btn-mark-in" class="btn btn-secondary" title="Trim klippets start til playhead (I)">[ Ind (I)</button>
+              <button type="button" id="btn-mark-out" class="btn btn-secondary" title="Trim klippets slut til playhead (O)">Ud (O) ]</button>
+              <button type="button" id="btn-split" class="btn btn-secondary" title="Split klip ved playhead (S)">✂ Split (S)</button>
             </div>
             <div class="scrubber-wrap">
               <input type="range" id="scrubber" min="0" max="100" step="0.04" value="0" aria-label="Tidslinje-scrubber" />
@@ -107,7 +114,7 @@
         <div class="card timeline-card">
           <div class="section-head">
             <h2>Multi-Track Tidslinje</h2>
-            <span class="hint" id="timeline-summary">Klik et klip for at inspicere eller trimme · J/K/L styrer afspilning</span>
+            <span class="hint" id="timeline-summary">I/O trimmer · S splitter · J/K/L styrer afspilning</span>
           </div>
 
           <div class="track-row">
@@ -125,19 +132,20 @@
         </div>
       </section>
 
-      <!-- Højre arbejdsdock: Inspektør / Mediebibliotek / QA & Diff / Feedback -->
+      <!-- Højre arbejdsdock (5 faner) -->
       <aside class="side-col">
         <div class="card dock-card">
           <nav class="tab-bar" role="tablist" aria-label="Værktøjspalette">
             <button type="button" class="tab-btn active" data-tab="inspector" role="tab" aria-selected="true">Inspektør</button>
+            <button type="button" class="tab-btn" data-tab="audio" role="tab" aria-selected="false">Lyd/Tekst</button>
             <button type="button" class="tab-btn" data-tab="media" role="tab" aria-selected="false">Medier</button>
-            <button type="button" class="tab-btn" data-tab="qa" role="tab" aria-selected="false">QA &amp; Diff</button>
-            <button type="button" class="tab-btn" data-tab="feedback" role="tab" aria-selected="false">Feedback</button>
+            <button type="button" class="tab-btn" data-tab="qa" role="tab" aria-selected="false">QA/Diff</button>
+            <button type="button" class="tab-btn" data-tab="feedback" role="tab" aria-selected="false">Noter</button>
           </nav>
 
           <!-- Tab 1: Klip-inspektør -->
           <div id="tab-inspector" class="tab-pane active">
-            <p class="hint" id="insp-empty">Vælg et klip i V1-tidslinjen her til venstre for at redigere det.</p>
+            <p class="hint" id="insp-empty">Vælg et klip i V1-tidslinjen for at trimme eller justere.</p>
             <form id="inspector-form" class="stack-form hidden">
               <div class="insp-header">
                 <strong id="insp-id">seg_01</strong>
@@ -181,7 +189,7 @@
               <div class="btn-row">
                 <button type="button" id="btn-move-left" class="btn btn-ghost">◀ Flyt før</button>
                 <button type="button" id="btn-move-right" class="btn btn-ghost">Flyt efter ▶</button>
-                <button type="button" id="btn-delete-seg" class="btn btn-danger">Slet klip</button>
+                <button type="button" id="btn-delete-seg" class="btn btn-danger">Slet</button>
               </div>
               <div id="insp-strip-wrap" class="strip-wrap hidden">
                 <img id="insp-strip-img" alt="12-frame cut-stribe" />
@@ -189,8 +197,60 @@
             </form>
           </div>
 
-          <!-- Tab 2: Mediebibliotek -->
+          <!-- Tab 2: Lyd & Tekst -->
+          <div id="tab-audio" class="tab-pane">
+            <form id="music-form" class="stack-form">
+              <strong>A3 Musik &amp; Beat-sync</strong>
+              <label>Musikfil i raw/
+                <select id="music-source"></select>
+              </label>
+              <div class="grid-2">
+                <label>Start i fil (sek)
+                  <input type="number" step="0.04" min="0" id="music-in" value="0" />
+                </label>
+                <label>Gain (dB)
+                  <input type="number" step="0.5" min="-36" max="6" id="music-gain" value="-7.5" />
+                </label>
+              </div>
+              <label class="check-row">
+                <input type="checkbox" id="music-autoduck" checked />
+                <span>Automatisk ducking under voiceover/fremhævet reallyd</span>
+              </label>
+              <div class="btn-row">
+                <button type="button" id="btn-analyze-music" class="btn btn-secondary">Analysér beats &amp; stilhed</button>
+                <button type="submit" class="btn btn-primary">Gem musikspor</button>
+              </div>
+              <div id="music-analysis-box" class="hint"></div>
+            </form>
+
+            <hr class="sep" />
+
+            <form id="title-form" class="stack-form">
+              <strong>V2 Titelkort ved playhead</strong>
+              <label>Titel
+                <input type="text" id="title-text" placeholder="F.eks. ONE WEDDING" required />
+              </label>
+              <label>Undertitel (valgfri)
+                <input type="text" id="title-sub" placeholder="TUSCANY · MAY 16, 2027" />
+              </label>
+              <div class="grid-2">
+                <label>Start (sek)
+                  <input type="number" step="0.04" min="0" id="title-start" value="0" />
+                </label>
+                <label>Varighed (sek)
+                  <input type="number" step="0.2" min="0.5" id="title-dur" value="3.4" />
+                </label>
+              </div>
+              <button type="submit" class="btn btn-secondary">Tilføj titelkort på V2</button>
+            </form>
+          </div>
+
+          <!-- Tab 3: Mediebibliotek & Ingest -->
           <div id="tab-media" class="tab-pane">
+            <div class="btn-row" style="margin-bottom:8px;">
+              <button type="button" id="btn-ingest-raw" class="btn btn-primary">Scan raw/ (Ingest)</button>
+              <button type="button" id="btn-open-raw" class="btn btn-secondary">Åbn raw/ i Finder</button>
+            </div>
             <div class="search-bar">
               <input type="search" id="media-query" placeholder="Søg på klip, sted, tekst eller tag..." />
               <button type="button" id="btn-media-search" class="btn btn-secondary">Søg</button>
@@ -198,7 +258,7 @@
             <div id="media-list" class="media-list"></div>
           </div>
 
-          <!-- Tab 3: QA & A/B Diff -->
+          <!-- Tab 4: QA & A/B Diff -->
           <div id="tab-qa" class="tab-pane">
             <div class="btn-row">
               <button type="button" id="btn-run-qa" class="btn btn-primary">Kør pre-render QA</button>
@@ -210,7 +270,7 @@
             <div id="diff-results" class="qa-box"></div>
           </div>
 
-          <!-- Tab 4: Feedback til AI-agent -->
+          <!-- Tab 5: Feedback til AI-agent -->
           <div id="tab-feedback" class="tab-pane">
             <form id="feedback-form" class="stack-form">
               <div class="form-row">
@@ -237,6 +297,44 @@
       </aside>
     </div>
   </main>
+
+  <!-- Modal: Nyt projekt -->
+  <div id="modal-project" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-proj-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="modal-proj-title">Opret eller montér projekt</h2>
+        <button type="button" class="btn btn-ghost modal-close" data-close="modal-project">✕</button>
+      </div>
+      <form id="modal-project-form" class="stack-form">
+        <label>Projektnavn
+          <input type="text" id="mp-name" placeholder="F.eks. Sommerferie 2027" required />
+        </label>
+        <label>Ekstern mappe (valgfri — lad stå tom for nyt projekt i ~/CutStudio/projects)
+          <input type="text" id="mp-ext" placeholder="/Users/..." />
+        </label>
+        <label>Beskrivelse
+          <input type="text" id="mp-desc" placeholder="Kort projektbeskrivelse" />
+        </label>
+        <button type="submit" class="btn btn-primary">Gem projekt</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Systemtjek & MCP -->
+  <div id="modal-system" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-sys-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="modal-sys-title">CutStudio Systemtjek</h2>
+        <button type="button" class="btn btn-ghost modal-close" data-close="modal-system">✕</button>
+      </div>
+      <div id="system-status-list" class="qa-box"></div>
+      <div class="btn-row" style="margin-top:12px;">
+        <button type="button" id="btn-register-mcp" class="btn btn-primary">Aktivér / Opdatér MCP i Antigravity</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
 
   <script src="/app.js"></script>
 </body>

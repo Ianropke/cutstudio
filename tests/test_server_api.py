@@ -96,6 +96,57 @@ def test_http_studio_api_lifecycle(tmp_path: Path) -> None:
         with pytest.raises(urllib.error.HTTPError) as exc_info:
             _req(f"{base}/media/http_film/exports/../../etc/passwd")
         assert exc_info.value.code == 400
+
+        # v1.1 endpoints: /api/system, /api/fingerprint, clone, music, title, thumb, ingest
+        _, sys_info = _req(f"{base}/api/system")
+        assert sys_info["version"] == "1.1.0"
+
+        _, fp1 = _req(f"{base}/api/fingerprint?project=http_film")
+        _, cloned = _req(
+            f"{base}/api/timeline/http_film/create",
+            method="POST",
+            body={"clone_from": "demo_v01", "timeline_id": "demo_v02"},
+        )
+        assert cloned["timeline_id"] == "demo_v02"
+
+        from tests.conftest import make_music_with_leading_silence
+        make_music_with_leading_silence(root / "raw" / "bgm.m4a", silence_sec=1.5, music_sec=2.0)
+        _, aud_files = _req(f"{base}/api/audio-files/http_film")
+        assert "raw/bgm.m4a" in aud_files["files"]
+
+        _, m_res = _req(
+            f"{base}/api/timeline/http_film/demo_v02/music",
+            method="POST",
+            body={"source_path": "raw/bgm.m4a", "in_sec": 1.5, "gain_db": -6.0, "auto_duck": True},
+        )
+        assert m_res["keyframes"] >= 1
+
+        _, t_res = _req(
+            f"{base}/api/timeline/http_film/demo_v02/title",
+            method="POST",
+            body={"title": "København", "start_sec": 0.0, "duration_sec": 2.0},
+        )
+        assert t_res["card_id"] == "title_01"
+
+        # Nyeste version demo_v02 skal ligge øverst og have needs_render=True
+        _, st2 = _req(f"{base}/api/state?project=http_film")
+        assert st2["versions"][0]["id"] == "demo_v02"
+        assert st2["versions"][0]["needs_render"] is True
+        assert st2["fingerprint"] != fp1["fingerprint"]
+
+        # Thumbnail-endpoint returnerer JPEG bytes
+        with _NO_PROXY_OPENER.open(f"{base}/api/thumb/http_film/shot_1?t=0.5", timeout=10) as resp:
+            assert resp.status == 200
+            assert resp.read(2) == b"\xff\xd8"
+
+        # Baggrunds-ingest via /api/ingest
+        _, ing_job = _req(f"{base}/api/ingest/http_film", method="POST", body={})
+        for _ in range(40):
+            _, ij = _req(f"{base}/api/jobs/{ing_job['job_id']}")
+            if ij["status"] in ("done", "error"):
+                break
+            time.sleep(0.2)
+        assert ij["status"] == "done" and ij["result"]["total_clips"] >= 1
     finally:
         srv.shutdown()
         srv.server_close()
