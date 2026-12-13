@@ -375,7 +375,7 @@ def make_handler(store: ProjectStore):
                         self.send_error(HTTPStatus.NOT_FOUND, "Ukendt clip_id")
                         return
                     t_sec = float((qs.get("t") or [str(round(clip.duration_sec * 0.5, 2))])[0])
-                    cache_dir = root / ".segment_cache" / "thumbs"
+                    cache_dir = store.workspace_root / ".thumb_cache" / slugify(pid)
                     cache_dir.mkdir(parents=True, exist_ok=True)
                     key = hashlib.sha256(f"{cid}:{t_sec:.2f}".encode("utf-8")).hexdigest()[:16]
                     jpg = cache_dir / f"{key}.jpg"
