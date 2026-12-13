@@ -28,6 +28,7 @@ rsync -a --delete \
   --exclude .pytest_cache \
   --exclude .segment_cache \
   --exclude .audio_cache \
+  --exclude .thumb_cache \
   --exclude bin \
   --exclude dist \
   --exclude projects \

@@ -115,3 +115,21 @@ def test_bryllupsvideo_schema_compatibility_readonly() -> None:
     assert len(tl.v1_segments) == 34
     assert len(tl.a3_music) == 1
     assert validate_timeline_against_index(tl, idx) == []
+
+
+def test_loudnorm_render_pipeline(tmp_path: Path) -> None:
+    store = ProjectStore(tmp_path)
+    store.create_project("Loudnorm Film", project_id="loudnorm_film")
+    root = store.resolve_project_root("loudnorm_film")
+    make_synthetic_video(root / "raw" / "clip_l.mov", 320, 180, 25, 1.8, 440)
+    idx = ingest_directory(
+        root / "raw", root / "proxies", root / "index" / "clips_index.json",
+        skip_whisper=True, skip_gemini=True, detect_shots=False,
+    )
+    tl = Timeline(
+        name="loud_demo",
+        target_lufs=-14.0,
+        v1_segments=[VideoSegment(id="s1", clip_id="clip_l", in_sec=0.0, out_sec=1.6)],
+    )
+    res = render_timeline(tl, idx, root, root / "exports" / "loud.mp4", use_cache=True, workers=1)
+    assert Path(res.out_mp4).exists() and Path(res.out_mp4).stat().st_size > 2000

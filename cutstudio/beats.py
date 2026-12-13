@@ -223,3 +223,59 @@ def snap_to_nearest_beat(target_sec: float, beats_sec: list[float], max_shift_se
     if abs(nearest - target_sec) <= max_shift_sec:
         return nearest
     return target_sec
+
+
+def compute_waveform_envelope(
+    audio_path: Path,
+    offset_sec: float = 0.0,
+    duration_sec: float | None = None,
+    points: int = 220,
+    include_beats: bool = True,
+    target_bpm: float = 112.0,
+) -> dict:
+    """Beregn normaliseret amplitude-kurve og relative beat-tidspunkter til UI-tidslinjen."""
+    pts = max(24, min(800, int(points)))
+    sr = 11025
+    samples = decode_mono_pcm(audio_path, sr=sr, offset_sec=max(0.0, offset_sec), max_duration_sec=duration_sec)
+    eff_dur = float(samples.size / sr) if samples.size else float(duration_sec or 0.0)
+
+    if samples.size == 0:
+        peaks = [0.0] * pts
+    else:
+        bucket = max(1, samples.size // pts)
+        usable = samples[: bucket * pts] if samples.size >= bucket * pts else samples
+        actual_pts = max(1, usable.size // bucket)
+        blocks = usable[: actual_pts * bucket].reshape(actual_pts, bucket)
+        raw_peaks = np.max(np.abs(blocks), axis=1)
+        max_val = float(np.max(raw_peaks)) if raw_peaks.size else 1.0
+        norm = raw_peaks / max(max_val, 1e-6)
+        peaks = [round(float(v), 3) for v in norm[:pts]]
+        while len(peaks) < pts:
+            peaks.append(0.0)
+
+    bpm = float(target_bpm)
+    beats_sec: list[float] = []
+    if include_beats and samples.size >= sr // 2:
+        max_b = min(180.0, duration_sec if duration_sec and duration_sec > 1.0 else 120.0)
+        bdata = analyze_audio_beats(
+            audio_path,
+            target_bpm=target_bpm,
+            offset_ms=int(round(max(0.0, offset_sec) * 1000)),
+            max_duration_s=max_b,
+        )
+        bpm = float(bdata["bpm"])
+        off_s = max(0.0, float(offset_sec))
+        beats_sec = [
+            round((b / 1000.0) - off_s, 3)
+            for b in bdata["beats"]
+            if (b / 1000.0) >= off_s - 0.01 and (duration_sec is None or (b / 1000.0) - off_s <= duration_sec + 0.05)
+        ]
+
+    return {
+        "points": len(peaks),
+        "duration_sec": round(eff_dur, 3),
+        "offset_sec": round(max(0.0, offset_sec), 3),
+        "peaks": peaks,
+        "bpm": round(bpm, 2),
+        "beats_sec": beats_sec,
+    }

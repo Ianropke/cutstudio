@@ -10,6 +10,7 @@
     feedbackNotes: [],
     fingerprint: null,
     activeJobTimer: null,
+    waveform: null,
   };
 
   const el = (id) => document.getElementById(id);
@@ -87,6 +88,100 @@
     document.querySelectorAll("#track-v1 .seg-block").forEach((node) => {
       node.classList.toggle("active", Boolean(item && node.dataset.segId === item.id));
     });
+    if (state.waveform?.has_music) drawWaveform();
+  }
+
+  function drawWaveform() {
+    const wrap = el("waveform-wrap");
+    const canvas = el("audio-waveform-canvas");
+    const wf = state.waveform;
+    if (!wrap || !canvas || !wf || !wf.has_music || !wf.peaks?.length) {
+      if (wrap) wrap.classList.add("hidden");
+      return;
+    }
+    wrap.classList.remove("hidden");
+    const cssW = Math.max(240, canvas.clientWidth || wrap.clientWidth || 600);
+    const cssH = 54;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    const dur = Math.max(1.0, wf.total_duration_sec || wf.duration_sec || 1.0);
+    const peaks = wf.peaks;
+    const n = peaks.length;
+    const barW = Math.max(1.5, cssW / n);
+    const midY = cssH * 0.56;
+
+    // 1. Amplitude bars
+    ctx.fillStyle = "#5b7c99";
+    for (let i = 0; i < n; i += 1) {
+      const h = Math.max(2, peaks[i] * (cssH * 0.72));
+      const x = (i / n) * cssW;
+      ctx.fillRect(x, midY - h * 0.5, Math.max(1, barW - 0.8), h);
+    }
+
+    // 2. Beat ticks
+    ctx.strokeStyle = "rgba(244, 198, 92, 0.55)";
+    ctx.lineWidth = 1;
+    (wf.beats_sec || []).forEach((bSec) => {
+      const tPos = (wf.timeline_start_sec || 0) + bSec;
+      if (tPos < 0 || tPos > dur) return;
+      const x = (tPos / dur) * cssW;
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, cssH);
+      ctx.stroke();
+    });
+
+    // 3. Volume ducking envelope (orange)
+    const kfs = wf.volume_keyframes || [];
+    if (kfs.length) {
+      ctx.strokeStyle = "#e08b4f";
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      kfs.forEach((kf, idx) => {
+        const x = Math.min(cssW, Math.max(0, (kf.time_sec / dur) * cssW));
+        const normDb = Math.max(0, Math.min(1, 1 + (kf.gain_db || 0) / 14));
+        const y = 8 + (1 - normDb) * (cssH - 18);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
+
+    // 4. Live playhead
+    const playT = el("video-player").currentTime || 0;
+    const px = Math.min(cssW - 1, Math.max(0, (playT / dur) * cssW));
+    ctx.strokeStyle = "#f4efe6";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(px, 0);
+    ctx.lineTo(px, cssH);
+    ctx.stroke();
+
+    const kText = kfs.length ? ` · ${kfs.length} duck-kfs` : "";
+    el("wf-meta").textContent = `${wf.music_id} · ~${wf.bpm} BPM${kText}`;
+  }
+
+  async function loadWaveform(ver) {
+    const wrap = el("waveform-wrap");
+    if (!ver || !ver.timeline?.a3_music?.length) {
+      state.waveform = null;
+      if (wrap) wrap.classList.add("hidden");
+      return;
+    }
+    try {
+      const wf = await api(`/api/waveform/${encodeURIComponent(state.projectId)}/${encodeURIComponent(ver.id)}`);
+      state.waveform = wf;
+      drawWaveform();
+    } catch (_) {
+      if (wrap) wrap.classList.add("hidden");
+    }
   }
 
   function renderVersionOptions(selectEl, versions, includeNone = false) {
@@ -203,6 +298,7 @@
       el("music-in").value = String(m.in_sec ?? 0);
       el("music-gain").value = String(m.gain_db ?? -7.5);
     }
+    loadWaveform(ver);
   }
 
   function populateInspector(segId) {
@@ -223,8 +319,16 @@
     el("insp-speed").value = String(seg.speed);
     el("insp-layout").value = seg.layout_mode;
     el("insp-gain").value = String(seg.audio_gain_db);
+    const bri = Number(seg.brightness ?? 0);
+    const gam = Number(seg.gamma ?? 1.0);
+    el("insp-brightness").value = String(bri);
+    el("insp-brightness-val").textContent = bri.toFixed(2);
+    el("insp-gamma").value = String(gam);
+    el("insp-gamma-val").textContent = gam.toFixed(2);
+    el("insp-stabilize").checked = Boolean(seg.stabilize);
     el("insp-note").value = seg.note || "";
     el("insp-strip-wrap").classList.add("hidden");
+    el("insp-anchor-meta").classList.add("hidden");
   }
 
   function renderFeedbackList() {
@@ -345,8 +449,9 @@
       { ok: true, title: `CutStudio v${sys.version}`, msg: `Workspace: ${sys.workspace}` },
       { ok: sys.has_ffmpeg_full, title: "FFmpeg-full (LUT, vidstab, zscale)", msg: sys.ffmpeg_bin },
       { ok: sys.vision_matte, title: "Apple Vision Forgrundsmaske", msg: sys.vision_matte ? "Kompileret og klar" : "Bruger NumPy fallback (mangler swiftc/binary)" },
-      { ok: sys.whisper_available, title: "Lokal Whisper transskription", msg: sys.whisper_available ? "mlx-whisper installeret" : "Ikke installeret (valgfri til interviews: uv pip install mlx-whisper)" },
-      { ok: sys.mcp_registered, title: "Antigravity MCP (31 værktøjer)", msg: sys.mcp_registered ? `${sys.mcp_command} -> ${sys.mcp_workspace}` : "Ikke registreret endnu" },
+      { ok: sys.whisper_available, title: "Lokal Whisper transskription", msg: sys.whisper_available ? "mlx-whisper installeret og klar" : "Ikke installeret (valgfri til interviews: uv pip install mlx-whisper)" },
+      { ok: sys.mcp_registered, title: "CutStudio MCP (31 værktøjer)", msg: sys.mcp_registered ? `${sys.mcp_command} -> ${sys.mcp_workspace}` : "Ikke registreret endnu" },
+      { ok: sys.celstudio_mcp_registered, title: "CelStudio MCP (2D-animation & Freeze-Sketch)", msg: sys.celstudio_mcp_registered ? "Registreret i mcp_config.json" : "Ikke registreret endnu" },
     ];
     el("system-status-list").innerHTML = rows
       .map((r) => `<div class="qa-issue ${r.ok ? "qa-ok" : "qa-warning"}"><strong>${r.ok ? "✓" : "!"} ${r.title}</strong><br/><span class="hint">${r.msg}</span></div>`)
@@ -528,6 +633,17 @@
       video.currentTime = Number(e.target.value);
       updateHud();
     });
+    el("audio-waveform-canvas").addEventListener("click", (e) => {
+      if (!state.waveform?.has_music) return;
+      const rect = e.currentTarget.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const dur = state.waveform.total_duration_sec || video.duration || 0;
+      if (dur > 0) {
+        video.currentTime = ratio * dur;
+        updateHud();
+      }
+    });
+    window.addEventListener("resize", () => { if (state.waveform?.has_music) drawWaveform(); });
     el("btn-play").addEventListener("click", () => {
       if (video.paused) { video.play().catch(() => {}); el("btn-play").textContent = "Pause"; }
       else { video.pause(); el("btn-play").textContent = "Afspil"; }
@@ -569,7 +685,7 @@
       const ver = currentVersionObj();
       if (!ver) return;
       const res = await api(`/api/export/${state.projectId}/${ver.id}`, { method: "POST", body: "{}" });
-      showToast(`Eksporterede ${ver.id}.fcpxml & .otio`, {
+      showToast(`Eksporterede ${ver.id}.fcpxml, .otio & .srt`, {
         actionLabel: "Åbn i Finder",
         onAction: () => api("/api/reveal", { method: "POST", body: JSON.stringify({ project: state.projectId, rel_path: res.fcpxml_rel }) }),
       });
@@ -584,7 +700,11 @@
     el("btn-render").addEventListener("click", async () => {
       const ver = currentVersionObj();
       if (!ver) return;
-      const { job_id } = await api(`/api/render/${state.projectId}/${ver.id}`, { method: "POST", body: "{}" });
+      const targetLufs = el("render-loudnorm")?.checked ? -14.0 : null;
+      const { job_id } = await api(`/api/render/${state.projectId}/${ver.id}`, {
+        method: "POST",
+        body: JSON.stringify({ target_lufs: targetLufs }),
+      });
       pollBackgroundJob(job_id, async (job) => {
         showToast(job.message || "Render færdig");
         await refreshState(ver.id, true);
@@ -593,6 +713,13 @@
 
     document.querySelectorAll(".tab-btn").forEach((b) => {
       b.addEventListener("click", () => switchTab(b.dataset.tab));
+    });
+
+    el("insp-brightness").addEventListener("input", (e) => {
+      el("insp-brightness-val").textContent = Number(e.target.value).toFixed(2);
+    });
+    el("insp-gamma").addEventListener("input", (e) => {
+      el("insp-gamma-val").textContent = Number(e.target.value).toFixed(2);
     });
 
     el("inspector-form").addEventListener("submit", async (e) => {
@@ -609,6 +736,9 @@
           speed: Number(el("insp-speed").value),
           layout_mode: el("insp-layout").value,
           audio_gain_db: Number(el("insp-gain").value),
+          brightness: Number(el("insp-brightness").value),
+          gamma: Number(el("insp-gamma").value),
+          stabilize: el("insp-stabilize").checked,
           note: el("insp-note").value,
         }),
       });
@@ -616,13 +746,56 @@
       await refreshState(ver.id, true);
     });
 
+    const applyPreset = async (onlySelected) => {
+      const ver = currentVersionObj();
+      if (!ver) return;
+      const preset = el("insp-preset").value;
+      const segIds = onlySelected && state.selectedSegId ? [state.selectedSegId] : null;
+      const res = await api(`/api/timeline/${state.projectId}/${ver.id}/preset`, {
+        method: "POST",
+        body: JSON.stringify({ preset, segment_ids: segIds }),
+      });
+      showToast(`Preset '${preset}' anvendt på ${res.updated_ids.length} klip`);
+      await refreshState(ver.id, true);
+    };
+    el("btn-apply-preset-seg").addEventListener("click", () => applyPreset(true).catch((err) => showToast(err.message, { isError: true })));
+    el("btn-apply-preset-all").addEventListener("click", () => applyPreset(false).catch((err) => showToast(err.message, { isError: true })));
+
     el("btn-insp-strip").addEventListener("click", () => {
       const ver = currentVersionObj();
       const seg = ver?.timeline?.v1_segments?.find((s) => s.id === state.selectedSegId);
       if (!seg) return;
       const center = (seg.in_sec + seg.out_sec) * 0.5;
       el("insp-strip-img").src = `/api/inspect/${state.projectId}/strip?clip_id=${encodeURIComponent(seg.clip_id)}&center=${center.toFixed(2)}`;
+      el("insp-anchor-meta").classList.add("hidden");
       el("insp-strip-wrap").classList.remove("hidden");
+    });
+
+    el("btn-insp-anchor").addEventListener("click", async () => {
+      const ver = currentVersionObj();
+      const seg = ver?.timeline?.v1_segments?.find((s) => s.id === state.selectedSegId);
+      if (!seg) return;
+      const item = ver.layout?.find((x) => x.id === seg.id);
+      const tPlay = video.currentTime || 0;
+      const tSrc = item && tPlay >= item.timeline_start && tPlay <= item.timeline_end
+        ? seg.in_sec + (tPlay - item.timeline_start) * seg.speed
+        : (seg.in_sec + seg.out_sec) * 0.5;
+      const res = await api(`/api/inspect/${state.projectId}/anchor`, {
+        method: "POST",
+        body: JSON.stringify({ clip_id: seg.clip_id, time_sec: Number(tSrc.toFixed(2)) }),
+      });
+      el("insp-strip-img").src = `${res.url}?t=${Date.now()}`;
+      const swatches = (res.lighting?.paletteHex || [])
+        .map((hx) => `<span class="swatch-chip"><span class="swatch-dot" style="background:${hx}"></span>${hx}</span>`)
+        .join("");
+      const meta = el("insp-anchor-meta");
+      meta.innerHTML = `${swatches}<span>Lys: ${res.lighting?.brightness ?? "?"}</span>`;
+      meta.classList.remove("hidden");
+      el("insp-strip-wrap").classList.remove("hidden");
+      showToast(`Anker gemt: ${res.rel_path}`, {
+        actionLabel: "Finder",
+        onAction: () => api("/api/reveal", { method: "POST", body: JSON.stringify({ project: state.projectId, rel_path: res.rel_path }) }),
+      });
     });
 
     const moveSelected = async (delta) => {

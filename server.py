@@ -26,11 +26,12 @@ if str(ROOT_DIR) not in sys.path:
 
 from cutstudio import __version__
 from cutstudio.audio_mix import generate_auto_duck_keyframes
-from cutstudio.beats import analyze_music_profile
+from cutstudio.beats import analyze_music_profile, compute_waveform_envelope
 from cutstudio.cache import SegmentCache
-from cutstudio.exporters import export_fcpxml, export_otio
+from cutstudio.exporters import export_fcpxml, export_otio, export_srt
 from cutstudio.ingest import ingest_directory
 from cutstudio.inspect import (
+    extract_frame_anchor,
     extract_frame_image,
     render_strip_image,
     resolve_clip_media,
@@ -38,6 +39,7 @@ from cutstudio.inspect import (
     to_png_bytes,
 )
 from cutstudio.media_bin import get_ffmpeg_bin, has_filter
+from cutstudio.presets import EDIT_PRESETS, apply_edit_preset
 from cutstudio.project_store import ProjectStore, atomic_write_text, safe_subpath, slugify
 from cutstudio.qa import validate_timeline_qa
 from cutstudio.renderer import render_timeline
@@ -96,16 +98,19 @@ def compute_project_fingerprint(store: ProjectStore, project_id: str) -> str:
 def get_system_status(store: ProjectStore) -> dict:
     mcp_cfg = Path.home() / ".gemini" / "config" / "mcp_config.json"
     mcp_reg = False
+    cel_reg = False
     mcp_cmd = None
     mcp_ws = None
     if mcp_cfg.exists():
         try:
             data = json.loads(mcp_cfg.read_text(encoding="utf-8"))
-            entry = (data.get("mcpServers") or {}).get("cutstudio")
+            servers = data.get("mcpServers") or {}
+            entry = servers.get("cutstudio")
             if entry:
                 mcp_reg = True
                 mcp_cmd = entry.get("command")
                 mcp_ws = (entry.get("env") or {}).get("CUTSTUDIO_WORKSPACE")
+            cel_reg = bool(servers.get("celstudio"))
         except Exception:
             pass
 
@@ -121,6 +126,7 @@ def get_system_status(store: ProjectStore) -> dict:
         "vision_matte": vision_ok,
         "whisper_available": importlib.util.find_spec("mlx_whisper") is not None,
         "mcp_registered": mcp_reg,
+        "celstudio_mcp_registered": cel_reg,
         "mcp_command": mcp_cmd,
         "mcp_workspace": mcp_ws,
         "mcp_config_path": str(mcp_cfg),
@@ -345,6 +351,51 @@ def make_handler(store: ProjectStore):
                     pid, tid = m_tl.group(1), m_tl.group(2)
                     tl = store.load_timeline(pid, tid)
                     self.send_json({"timeline": tl.model_dump(), "total_duration_sec": tl.total_duration_sec})
+                    return
+
+                m_wf = re.fullmatch(r"/api/waveform/([^/]+)/([^/]+)", path)
+                if m_wf:
+                    pid, tid = m_wf.group(1), m_wf.group(2)
+                    root = store.resolve_project_root(pid)
+                    tl = store.load_timeline(pid, tid)
+                    if not tl.a3_music:
+                        self.send_json({"has_music": False, "total_duration_sec": tl.total_duration_sec})
+                        return
+                    mclip = tl.a3_music[0]
+                    ap = resolve_project_path(root, mclip.source_path)
+                    if not ap.exists():
+                        self.send_json({"has_music": False, "error": f"Fil mangler: {mclip.source_path}"})
+                        return
+                    points = int((qs.get("points") or ["220"])[0])
+                    dur_s = (
+                        max(0.5, mclip.out_sec - mclip.in_sec)
+                        if mclip.out_sec is not None
+                        else max(1.0, tl.total_duration_sec - mclip.timeline_start_sec)
+                    )
+                    st_stat = ap.stat()
+                    wf_key = hashlib.sha256(
+                        f"{ap}:{st_stat.st_mtime_ns}:{mclip.in_sec:.3f}:{dur_s:.3f}:{points}".encode("utf-8")
+                    ).hexdigest()[:16]
+                    wf_dir = store.workspace_root / ".thumb_cache" / slugify(pid)
+                    wf_dir.mkdir(parents=True, exist_ok=True)
+                    wf_cache = wf_dir / f"wf_{wf_key}.json"
+                    if wf_cache.exists():
+                        env_data = json.loads(wf_cache.read_text(encoding="utf-8"))
+                    else:
+                        env_data = compute_waveform_envelope(
+                            ap, offset_sec=mclip.in_sec, duration_sec=dur_s, points=points, include_beats=True
+                        )
+                        wf_cache.write_text(json.dumps(env_data), encoding="utf-8")
+                    self.send_json({
+                        "has_music": True,
+                        "music_id": mclip.id,
+                        "source_path": mclip.source_path,
+                        "gain_db": mclip.gain_db,
+                        "timeline_start_sec": mclip.timeline_start_sec,
+                        "total_duration_sec": tl.total_duration_sec,
+                        "volume_keyframes": [k.model_dump() for k in mclip.volume_keyframes],
+                        **env_data,
+                    })
                     return
 
                 m_diff = re.fullmatch(r"/api/timeline/([^/]+)/([^/]+)/diff", path)
@@ -622,12 +673,41 @@ def make_handler(store: ProjectStore):
                     seg = next((s for s in data["v1_segments"] if s["id"] == sid), None)
                     if not seg:
                         raise FileNotFoundError(f"Segment '{sid}' ikke fundet.")
-                    for fld in ("in_sec", "out_sec", "speed", "layout_mode", "audio_gain_db", "note", "scene"):
+                    for fld in ("in_sec", "out_sec", "speed", "layout_mode", "audio_gain_db", "gamma", "brightness", "stabilize", "zoom_start", "zoom_end", "bg_color", "note", "scene"):
                         if fld in body and body[fld] is not None:
                             seg[fld] = body[fld]
                     new_tl = Timeline.model_validate(data)
                     store.save_timeline(pid, tid, new_tl, snapshot=True)
                     self.send_json({"ok": True, "total_duration_sec": new_tl.total_duration_sec})
+                    return
+
+                m_preset = re.fullmatch(r"/api/timeline/([^/]+)/([^/]+)/preset", path)
+                if m_preset:
+                    pid, tid = m_preset.group(1), m_preset.group(2)
+                    tl = store.load_timeline(pid, tid)
+                    preset_name = str(body["preset"])
+                    seg_ids = body.get("segment_ids")
+                    new_tl, touched = apply_edit_preset(tl, preset_name, segment_ids=seg_ids)
+                    store.save_timeline(pid, tid, new_tl, snapshot=True)
+                    self.send_json({"ok": True, "preset": preset_name, "updated_ids": touched})
+                    return
+
+                m_anchor = re.fullmatch(r"/api/inspect/([^/]+)/anchor", path)
+                if m_anchor:
+                    pid = m_anchor.group(1)
+                    root = store.resolve_project_root(pid)
+                    cid = str(body["clip_id"])
+                    clip = store.load_index(pid).by_id().get(cid)
+                    if clip is None:
+                        raise FileNotFoundError(f"Ukendt clip_id '{cid}'.")
+                    t_sec = max(0.0, float(body.get("time_sec", 0.0)))
+                    fname = f"anchor_{slugify(cid)}_{int(round(t_sec * 100)):05d}.png"
+                    out_p = safe_subpath(root, "exports", "inspect", fname)
+                    store.assert_writable(pid, out_p, is_edit=False)
+                    _, info = extract_frame_anchor(clip, t_sec, root, out_path=out_p, max_w=960)
+                    info["rel_path"] = f"exports/inspect/{fname}"
+                    info["url"] = f"/media/{pid}/exports/inspect/{fname}"
+                    self.send_json({"ok": True, **info})
                     return
 
                 m_split = re.fullmatch(r"/api/timeline/([^/]+)/([^/]+)/segment/split", path)
@@ -754,10 +834,19 @@ def make_handler(store: ProjectStore):
                     idx = store.load_index(pid)
                     xml_p = safe_subpath(root, "exports", f"{slugify(tid)}.fcpxml")
                     otio_p = safe_subpath(root, "exports", f"{slugify(tid)}.otio")
+                    srt_p = safe_subpath(root, "exports", f"{slugify(tid)}.srt")
                     store.assert_writable(pid, xml_p, is_edit=False)
                     export_fcpxml(tl, idx, root, xml_p)
                     export_otio(tl, idx, root, otio_p)
-                    self.send_json({"ok": True, "fcpxml": str(xml_p), "otio": str(otio_p), "fcpxml_rel": f"exports/{xml_p.name}"})
+                    export_srt(tl, idx, srt_p)
+                    self.send_json({
+                        "ok": True,
+                        "fcpxml": str(xml_p),
+                        "otio": str(otio_p),
+                        "srt": str(srt_p),
+                        "fcpxml_rel": f"exports/{xml_p.name}",
+                        "srt_rel": f"exports/{srt_p.name}",
+                    })
                     return
 
                 m_render = re.fullmatch(r"/api/render/([^/]+)/([^/]+)", path)
@@ -768,6 +857,7 @@ def make_handler(store: ProjectStore):
                     idx = store.load_index(pid)
                     out_p = safe_subpath(root, "exports", f"{slugify(tid)}.mp4")
                     store.assert_writable(pid, out_p, is_edit=False)
+                    target_lufs = float(body["target_lufs"]) if body.get("target_lufs") is not None else None
 
                     jid = uuid.uuid4().hex[:12]
                     with JOBS_LOCK:
@@ -778,7 +868,7 @@ def make_handler(store: ProjectStore):
                             with JOBS_LOCK:
                                 JOBS[jid].update({"stage": stage, "done": done, "total": total, "message": msg})
                         try:
-                            res = render_timeline(tl, idx, root, out_p, use_cache=True, workers=2, progress_cb=on_prog)
+                            res = render_timeline(tl, idx, root, out_p, use_cache=True, workers=2, target_lufs=target_lufs, progress_cb=on_prog)
                             with JOBS_LOCK:
                                 JOBS[jid].update({"status": "done", "message": f"Færdig på {res.elapsed_sec:.1f}s ({res.cache_hits}/{res.segments_total} cache hits)", "result": res.model_dump()})
                         except Exception as exc:

@@ -17,9 +17,10 @@ ROOT = Path(os.environ.get("CUTSTUDIO_ROOT") or Path(__file__).resolve().parent)
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from cutstudio import __version__
 from cutstudio.audio_mix import generate_auto_duck_keyframes
 from cutstudio.beats import analyze_music_profile
-from cutstudio.exporters import export_fcpxml, export_otio
+from cutstudio.exporters import export_fcpxml, export_otio, export_srt
 from cutstudio.ingest import ingest_directory
 from cutstudio.inspect import (
     extract_frame_anchor,
@@ -247,6 +248,11 @@ def tool_trim_segment(args: dict) -> dict:
         ("audioInOffset", "audio_in_offset"),
         ("audioOutOffset", "audio_out_offset"),
         ("transitionIn", "transition_in"),
+        ("gamma", "gamma"),
+        ("brightness", "brightness"),
+        ("stabilize", "stabilize"),
+        ("zoomStart", "zoom_start"),
+        ("zoomEnd", "zoom_end"),
         ("note", "note"),
     ):
         if k_arg in args and args[k_arg] is not None:
@@ -584,6 +590,7 @@ def tool_render_timeline(args: dict) -> dict:
         use_originals=bool(args.get("useOriginals", False)),
         use_cache=bool(args.get("useCache", True)),
         workers=int(args.get("workers", 2)),
+        target_lufs=(float(args["targetLufs"]) if args.get("targetLufs") is not None else None),
     )
     return _text_res(res.model_dump())
 
@@ -596,16 +603,21 @@ def tool_export_interchange(args: dict) -> dict:
     idx = store.load_index(pid)
     fmt = args.get("format", "both")
     written: dict[str, str] = {}
-    if fmt in ("fcpxml", "both"):
+    if fmt in ("fcpxml", "both", "all"):
         xml_p = safe_subpath(root, "exports", f"{slugify(tid)}.fcpxml")
         store.assert_writable(pid, xml_p, is_edit=False)
         export_fcpxml(tl, idx, root, xml_p)
         written["fcpxml"] = str(xml_p)
-    if fmt in ("otio", "both"):
+    if fmt in ("otio", "both", "all"):
         otio_p = safe_subpath(root, "exports", f"{slugify(tid)}.otio")
         store.assert_writable(pid, otio_p, is_edit=False)
         export_otio(tl, idx, root, otio_p)
         written["otio"] = str(otio_p)
+    if fmt in ("srt", "all"):
+        srt_p = safe_subpath(root, "exports", f"{slugify(tid)}.srt")
+        store.assert_writable(pid, srt_p, is_edit=False)
+        export_srt(tl, idx, srt_p)
+        written["srt"] = str(srt_p)
     return _text_res({"ok": True, "exports": written})
 
 
@@ -648,7 +660,9 @@ TOOLS = [
             "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "segmentId": {"type": "string"},
             "inSec": {"type": "number"}, "outSec": {"type": "number"}, "speed": {"type": "number"},
             "layoutMode": {"type": "string"}, "audioGainDb": {"type": "number"}, "audioInOffset": {"type": "number"},
-            "audioOutOffset": {"type": "number"}, "transitionIn": {"type": "string"}, "note": {"type": "string"},
+            "audioOutOffset": {"type": "number"}, "transitionIn": {"type": "string"},
+            "gamma": {"type": "number"}, "brightness": {"type": "number"}, "stabilize": {"type": "boolean"},
+            "zoomStart": {"type": "number"}, "zoomEnd": {"type": "number"}, "note": {"type": "string"},
         }}, tool_trim_segment),
     ("split_segment", "Split ét V1-segment i to præcist ved tidslinje-tidspunktet atTimelineSec.", {
         "type": "object", "required": ["projectId", "timelineId", "segmentId", "atTimelineSec"], "properties": {
@@ -740,11 +754,11 @@ TOOLS = [
     ("render_timeline", "Render tidslinje til 25 fps H.264 MP4 med content-addressed segment-cache og parallel eksekvering.", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "useOriginals": {"type": "boolean"},
-            "useCache": {"type": "boolean"}, "workers": {"type": "integer"},
+            "useCache": {"type": "boolean"}, "workers": {"type": "integer"}, "targetLufs": {"type": "number"},
         }}, tool_render_timeline),
-    ("export_interchange", "Eksportér tidslinje til FCPXML 1.10 (DaVinci Resolve m/volume-keyframes & markers) og OpenTimelineIO (.otio).", {
+    ("export_interchange", "Eksportér tidslinje til FCPXML 1.10 (DaVinci Resolve m/volume-keyframes, titler & markers), OTIO og/eller SRT undertekster.", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
-            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "format": {"type": "string", "enum": ["fcpxml", "otio", "both"]},
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "format": {"type": "string", "enum": ["fcpxml", "otio", "srt", "both", "all"]},
         }}, tool_export_interchange),
 ]
 
@@ -773,7 +787,7 @@ def handle_request(req: dict) -> dict | None:
             "result": {
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "cutstudio", "version": "1.0.0"},
+                "serverInfo": {"name": "cutstudio", "version": __version__},
             },
         }
     if method == "tools/list":

@@ -60,6 +60,21 @@ def _append_audio_adjust_volume(elem: ET.Element, aclip: AudioClip, anchor_src_s
         ET.SubElement(anim, "keyframe", time=kf_time, value=f"{total_db:.1f}dB")
 
 
+def _hex_to_fcpx_rgba(hex_color: str) -> str:
+    h = (hex_color or "#F4EFE6").strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    if len(h) != 6:
+        return "0.957 0.937 0.902 1"
+    try:
+        r = int(h[0:2], 16) / 255.0
+        g = int(h[2:4], 16) / 255.0
+        b = int(h[4:6], 16) / 255.0
+        return f"{r:.3f} {g:.3f} {b:.3f} 1"
+    except ValueError:
+        return "0.957 0.937 0.902 1"
+
+
 def export_fcpxml(
     timeline: Timeline,
     index: ClipsIndex,
@@ -89,6 +104,15 @@ def export_fcpxml(
         height=str(timeline.height),
         colorSpace="1-1-1 (Rec. 709)",
     )
+
+    if timeline.v2_titles:
+        ET.SubElement(
+            resources,
+            "effect",
+            id="r_title",
+            name="Basic Title",
+            uid=".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti",
+        )
 
     asset_ids: dict[str, str] = {}
     res_counter = 2
@@ -283,6 +307,31 @@ def export_fcpxml(
                 value=f"[{marker.kind}] {marker.label}",
             )
 
+        for t_idx, card in enumerate(timeline.v2_titles, start=1):
+            t_elem = ET.SubElement(
+                first_clip_elem,
+                "title",
+                ref="r_title",
+                lane="1",
+                name=card.id,
+                offset=to_fcpx_time(anchor_start + card.start_sec, timeline.fps),
+                duration=to_fcpx_time(card.duration_sec, timeline.fps),
+                start="3600s",
+            )
+            full_txt = f"{card.title}\n{card.subtitle}" if card.subtitle else card.title
+            text_elem = ET.SubElement(t_elem, "text")
+            ET.SubElement(text_elem, "text-style", ref=f"ts_{t_idx}").text = full_txt
+            tdef = ET.SubElement(t_elem, "text-style-def", id=f"ts_{t_idx}")
+            ET.SubElement(
+                tdef,
+                "text-style",
+                font="Helvetica",
+                fontSize="64",
+                fontFace="Regular",
+                fontColor=_hex_to_fcpx_rgba(card.text_color),
+                alignment="center",
+            )
+
         track_specs = [
             (timeline.a1_voiceover, "-2", "dialogue"),
             (timeline.a2_sfx, "-3", "effects"),
@@ -458,3 +507,56 @@ def export_otio(
     out_otio.parent.mkdir(parents=True, exist_ok=True)
     out_otio.write_text(json.dumps(otio_doc, ensure_ascii=False, indent=2), encoding="utf-8")
     return out_otio
+
+
+def _fmt_srt_time(seconds: float) -> str:
+    ms_total = max(0, int(round(seconds * 1000)))
+    ms = ms_total % 1000
+    s_total = ms_total // 1000
+    s = s_total % 60
+    m = (s_total // 60) % 60
+    h = s_total // 3600
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def export_srt(
+    timeline: Timeline,
+    index: ClipsIndex,
+    out_srt: Path,
+) -> Path:
+    """Eksportér Undertekster (.srt) ud fra V1-klips Whisper-transskriptioner og V2-titelkort."""
+    clips_map = index.by_id()
+    cues: list[tuple[float, float, str]] = []
+
+    for item in timeline.computed_v1_layout():
+        seg = item["segment"]
+        clip = clips_map.get(seg.clip_id)
+        if clip is None or not clip.transcript:
+            continue
+        t_start = float(item["timeline_start"])
+        for tseg in clip.transcript:
+            ov_start = max(seg.in_sec, tseg.start_sec)
+            ov_end = min(seg.out_sec, tseg.end_sec)
+            if ov_end - ov_start <= 0.05:
+                continue
+            txt = tseg.text.strip()
+            if not txt:
+                continue
+            cue_start = t_start + (ov_start - seg.in_sec) / seg.speed
+            cue_end = t_start + (ov_end - seg.in_sec) / seg.speed
+            if cue_end > cue_start + 0.05:
+                cues.append((cue_start, cue_end, txt))
+
+    for card in timeline.v2_titles:
+        txt = f"{card.title}\n{card.subtitle}".strip() if card.subtitle else card.title.strip()
+        if txt:
+            cues.append((card.start_sec, card.start_sec + card.duration_sec, txt))
+
+    cues.sort(key=lambda c: (c[0], c[1]))
+    blocks: list[str] = []
+    for idx_i, (st, en, txt) in enumerate(cues, start=1):
+        blocks.append(f"{idx_i}\n{_fmt_srt_time(st)} --> {_fmt_srt_time(en)}\n{txt}")
+
+    out_srt.parent.mkdir(parents=True, exist_ok=True)
+    out_srt.write_text(("\n\n".join(blocks) + "\n") if blocks else "", encoding="utf-8")
+    return out_srt

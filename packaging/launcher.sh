@@ -34,10 +34,9 @@ if [ -z "$PY" ] && [ -z "$UV_BIN" ]; then
   exit 1
 fi
 
-# Synk programkode, men rør ALDRIG brugerdata (projects, projects.json, .venv, caches)
+# Synk programkode når .appversion ændrer sig, men rør ALDRIG brugerdata (projects, projects.json, .venv, caches)
 INSTALLED="$(cat "$HOME_DIR/.appversion" 2>/dev/null || echo 0)"
-NEWEST="$(printf '%s\n%s\n' "$INSTALLED" "$VERSION" | sort -V | tail -1)"
-if { [ "$INSTALLED" != "$VERSION" ] && [ "$NEWEST" = "$VERSION" ]; } || [ ! -f "$HOME_DIR/server.py" ]; then
+if [ "$INSTALLED" != "$VERSION" ] || [ ! -f "$HOME_DIR/server.py" ]; then
   notify "Opdaterer CutStudio…"
   rsync -a \
     --exclude 'projects/' \
@@ -45,6 +44,7 @@ if { [ "$INSTALLED" != "$VERSION" ] && [ "$NEWEST" = "$VERSION" ]; } || [ ! -f "
     --exclude '.venv' \
     --exclude '.segment_cache' \
     --exclude '.audio_cache' \
+    --exclude '.thumb_cache' \
     --exclude 'bin/' \
     "$APP_RES/cutstudio/" "$HOME_DIR/"
 fi

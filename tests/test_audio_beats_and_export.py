@@ -7,11 +7,11 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from cutstudio.audio_mix import generate_auto_duck_keyframes, synth_sfx_wav
-from cutstudio.beats import analyze_music_profile, detect_leading_silence
-from cutstudio.exporters import export_fcpxml, export_otio
+from cutstudio.beats import analyze_music_profile, compute_waveform_envelope, detect_leading_silence
+from cutstudio.exporters import export_fcpxml, export_otio, export_srt
 from cutstudio.ingest import ingest_directory
 from cutstudio.qa import validate_timeline_qa
-from cutstudio.schema import AudioClip, Marker, Timeline, TitleCard, VideoSegment
+from cutstudio.schema import AudioClip, Marker, Timeline, TitleCard, TranscriptSegment, VideoSegment
 from tests.conftest import make_music_with_leading_silence, make_synthetic_video
 
 
@@ -78,3 +78,29 @@ def test_beats_silence_detection_auto_duck_and_fcpxml_otio_keyframes(tmp_path: P
     otio_data = json.loads(otio_out.read_text(encoding="utf-8"))
     assert otio_data["OTIO_SCHEMA"] == "Timeline.1"
     assert len(otio_data["tracks"]["children"]) == 4
+
+    # 3) v1.2 Waveform envelope, FCPXML <title> og SRT eksport
+    wf = compute_waveform_envelope(music, offset_sec=lead, duration_sec=2.5, points=64, include_beats=True)
+    assert wf["points"] == 64
+    assert max(wf["peaks"]) > 0.1
+    assert len(wf["beats_sec"]) >= 1
+
+    idx.clips[0].transcript = [
+        TranscriptSegment(start_sec=0.2, end_sec=1.6, text="Vi gifter os i Toscana"),
+    ]
+    title_tl = good_tl.model_copy(
+        update={
+            "v2_titles": [
+                TitleCard(id="title_01", start_sec=0.5, duration_sec=2.0, title="ONE WEDDING", subtitle="MAY 16, 2027", text_color="#6E5075")
+            ]
+        }
+    )
+    xml2 = export_fcpxml(title_tl, idx, tmp_path, tmp_path / "out_titles.fcpxml").read_text(encoding="utf-8")
+    root2 = ET.fromstring(xml2.split("<!DOCTYPE fcpxml>\n", 1)[1])
+    assert root2.find(".//effect[@id='r_title']") is not None
+    assert root2.find(".//title[@name='title_01']") is not None
+
+    srt_out = export_srt(title_tl, idx, tmp_path / "out.srt").read_text(encoding="utf-8")
+    assert "00:00:00,200 --> 00:00:01,600" in srt_out
+    assert "Vi gifter os i Toscana" in srt_out
+    assert "ONE WEDDING" in srt_out

@@ -489,6 +489,7 @@ def render_timeline(
     use_originals: bool = False,
     use_cache: bool = True,
     workers: int = 2,
+    target_lufs: float | None = None,
     progress_cb: Callable[[str, int, int, str], None] | None = None,
 ) -> RenderResult:
     """Render tidslinje til 25 fps H.264 MP4 med content-addressed segment-cache og parallel eksekvering."""
@@ -658,12 +659,22 @@ def render_timeline(
             mix_labels.append(lbl)
             input_idx += 1
 
+        eff_lufs = target_lufs if target_lufs is not None else timeline.target_lufs
+        use_loudnorm = eff_lufs is not None and has_filter("loudnorm")
         if len(mix_labels) == 1:
-            filter_parts.append(f"{mix_labels[0]}acopy[a_out]")
+            if use_loudnorm:
+                filter_parts.append(f"{mix_labels[0]}loudnorm=I={eff_lufs:.1f}:TP=-1.5:LRA=11,alimiter=limit=0.95[a_out]")
+            else:
+                filter_parts.append(f"{mix_labels[0]}acopy[a_out]")
         else:
-            filter_parts.append(
-                f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:normalize=0,alimiter=limit=0.95[a_out]"
-            )
+            if use_loudnorm:
+                filter_parts.append(
+                    f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:normalize=0,loudnorm=I={eff_lufs:.1f}:TP=-1.5:LRA=11,alimiter=limit=0.95[a_out]"
+                )
+            else:
+                filter_parts.append(
+                    f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:normalize=0,alimiter=limit=0.95[a_out]"
+                )
 
         if v_cur == "[0:v]":
             filter_parts.append("[0:v]copy[v_out]")

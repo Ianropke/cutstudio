@@ -97,9 +97,9 @@ def test_http_studio_api_lifecycle(tmp_path: Path) -> None:
             _req(f"{base}/media/http_film/exports/../../etc/passwd")
         assert exc_info.value.code == 400
 
-        # v1.1 endpoints: /api/system, /api/fingerprint, clone, music, title, thumb, ingest
+        # v1.1 & v1.2 endpoints: /api/system, /api/fingerprint, clone, music, waveform, title, preset, anchor, thumb, ingest
         _, sys_info = _req(f"{base}/api/system")
-        assert sys_info["version"] == "1.1.0"
+        assert sys_info["version"] == "1.2.0"
 
         _, fp1 = _req(f"{base}/api/fingerprint?project=http_film")
         _, cloned = _req(
@@ -133,6 +133,38 @@ def test_http_studio_api_lifecycle(tmp_path: Path) -> None:
         assert st2["versions"][0]["id"] == "demo_v02"
         assert st2["versions"][0]["needs_render"] is True
         assert st2["fingerprint"] != fp1["fingerprint"]
+
+        # Waveform endpoint + isolation i .thumb_cache/
+        _, wf_res = _req(f"{base}/api/waveform/http_film/demo_v02?points=80")
+        assert wf_res["has_music"] is True
+        assert len(wf_res["peaks"]) == 80
+        assert (tmp_path / ".thumb_cache" / "http_film").is_dir()
+
+        # Trim med VFX/farve + style preset + anchor frame + export m/SRT
+        _, trim_vfx = _req(
+            f"{base}/api/timeline/http_film/demo_v02/segment/trim",
+            method="POST",
+            body={"segment_id": "seg_01", "gamma": 1.15, "brightness": 0.06, "stabilize": False},
+        )
+        assert trim_vfx["ok"] is True
+
+        _, preset_res = _req(
+            f"{base}/api/timeline/http_film/demo_v02/preset",
+            method="POST",
+            body={"preset": "wes_anderson_postcard", "segment_ids": ["seg_01"]},
+        )
+        assert preset_res["updated_ids"] == ["seg_01"]
+
+        _, anchor_res = _req(
+            f"{base}/api/inspect/http_film/anchor",
+            method="POST",
+            body={"clip_id": "shot_1", "time_sec": 0.4},
+        )
+        assert anchor_res["ok"] is True and len(anchor_res["lighting"]["paletteHex"]) >= 1
+        assert (root / anchor_res["rel_path"]).exists()
+
+        _, exp_res = _req(f"{base}/api/export/http_film/demo_v02", method="POST", body={})
+        assert exp_res["ok"] and Path(exp_res["srt"]).exists()
 
         # Thumbnail-endpoint returnerer JPEG bytes
         with _NO_PROXY_OPENER.open(f"{base}/api/thumb/http_film/shot_1?t=0.5", timeout=10) as resp:

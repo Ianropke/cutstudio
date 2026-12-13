@@ -235,6 +235,7 @@ class Timeline(BaseModel):
     a3_music: list[AudioClip] = Field(default_factory=list)
     markers: list[Marker] = Field(default_factory=list)
     auto_duck_music_db: float = -10.0
+    target_lufs: float | None = Field(default=None, ge=-24.0, le=-8.0)
     look_lut: str | None = None
     film_grain: float = Field(default=0.0, ge=0.0, le=12.0)
     default_stabilize: bool = False

@@ -259,6 +259,67 @@ select:focus, input:focus, textarea:focus {
   padding: 3px 8px;
   border-radius: 999px;
 }
+.audio-stack { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.waveform-wrap {
+  background: #14171d;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.waveform-canvas {
+  width: 100%;
+  height: 54px;
+  display: block;
+  cursor: pointer;
+}
+.waveform-legend {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 10px;
+  color: var(--muted);
+  font-family: ui-monospace, Menlo, monospace;
+}
+.preset-bar {
+  background: #14171d;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.palette-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.swatch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 7px;
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 10px;
+  color: var(--ink);
+}
+.swatch-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
 
 .dock-card { padding: 0; overflow: hidden; }
 .tab-bar {
