@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CutStudio MCP Server v1.0 — lokal agent-first videoredigeringsmotor (JSON-RPC 2.0 over stdio).
+"""CutStudio MCP Server v2.0 — lokal agent-first narrativ videoredigeringsmotor (JSON-RPC 2.0 over stdio).
 
 Nul eksterne MCP-afhængigheder: ren Python stdlib + CutStudios lokale Pillow/NumPy/FFmpeg-motor.
 Returnerer strukturerede diffs og inline PNG-kontaktark/striber så AI-agenter aldrig klipper i blinde.
@@ -20,7 +20,13 @@ if str(ROOT) not in sys.path:
 from cutstudio import __version__
 from cutstudio.audio_mix import generate_auto_duck_keyframes
 from cutstudio.beats import analyze_music_profile
-from cutstudio.bridge import export_bridge_span, import_bridge_span
+from cutstudio.bridge import (
+    bridge_batch_status,
+    export_bridge_batch,
+    export_bridge_span,
+    import_bridge_batch,
+    import_bridge_span,
+)
 from cutstudio.cache import SegmentCache
 from cutstudio.exporters import export_fcpxml, export_otio, export_srt
 from cutstudio.ingest import ingest_directory
@@ -33,6 +39,15 @@ from cutstudio.inspect import (
     to_png_bytes,
 )
 from cutstudio.mixed_media import build_freeze_sketch_clip, track_video_point
+from cutstudio.narrative import (
+    NarrativePlan,
+    compile_narrative_timeline,
+    list_narrative_plans,
+    load_narrative_plan,
+    save_narrative_plan,
+    upsert_narrative_beat,
+)
+from cutstudio.narrative_qa import auto_fix_narrative_qa, validate_narrative_qa
 from cutstudio.presets import EDIT_PRESETS, apply_edit_preset, assemble_timelines, clone_aspect_variant
 from cutstudio.project_store import ProjectStore, safe_subpath, slugify
 from cutstudio.qa import validate_timeline_qa
@@ -53,7 +68,12 @@ from cutstudio.studio_fabric import (
     StudioLibrary,
     validate_fps,
 )
-from cutstudio.transcript_edit import build_interview_segments
+from cutstudio.transcript_edit import (
+    assemble_dialogue_timeline,
+    build_interview_segments,
+    cover_segment_with_broll,
+    search_soundbites,
+)
 
 
 def _get_store() -> ProjectStore:
@@ -723,6 +743,34 @@ def tool_bridge_span(args: dict) -> dict:
             allow_fps_convert=bool(args.get("allowFpsConvert", False)),
             library_root=lib_root,
         ))
+    if action == "batch_export":
+        return _text_res(export_bridge_batch(
+            store,
+            args["projectId"],
+            args["timelineId"],
+            segment_ids=args.get("segmentIds"),
+            plan_id=args.get("planId"),
+            library_root=lib_root,
+            anchor_at=str(args.get("anchorAt") or "in"),
+            batch_id=args.get("batchId"),
+        ))
+    if action == "batch_status":
+        return _text_res(bridge_batch_status(
+            store,
+            args["projectId"],
+            args["timelineId"],
+            library_root=lib_root,
+        ))
+    if action == "batch_import":
+        return _text_res(import_bridge_batch(
+            store,
+            args["projectId"],
+            args["timelineId"],
+            span_ids=args.get("spanIds"),
+            library_root=lib_root,
+            allow_partial=bool(args.get("allowPartial", True)),
+            allow_fps_convert=bool(args.get("allowFpsConvert", False)),
+        ))
     bstore = BridgeSpanStore(lib_root)
     if action == "list":
         spans = bstore.list_spans(status=args.get("status"), project_id=args.get("projectId"))
@@ -735,7 +783,125 @@ def tool_bridge_span(args: dict) -> dict:
     raise ValueError(f"Ukendt bridge_span action: '{action}'")
 
 
-# ---------- MCP værktøjs-katalog (33 tools) ----------
+def tool_narrative_plan(args: dict) -> dict:
+    action = str(args.get("action") or "list").strip().lower()
+    store = _get_store()
+    pid = slugify(args["projectId"])
+    if action == "list":
+        plans = list_narrative_plans(store, pid)
+        return _text_res({"ok": True, "project_id": pid, "count": len(plans), "plans": plans})
+    if action == "get":
+        pl = load_narrative_plan(store, pid, args["planId"])
+        return _text_res({"ok": True, "plan": pl.model_dump()})
+    if action == "create":
+        raw = dict(args.get("plan") or {})
+        raw.setdefault("id", args.get("planId") or "main_narrative")
+        raw["project_id"] = pid
+        if args.get("title") and not raw.get("title"):
+            raw["title"] = args["title"]
+        if args.get("fps") is not None and "fps" not in raw:
+            raw["fps"] = args["fps"]
+        if args.get("aspect") and "aspect_ratio" not in raw:
+            raw["aspect_ratio"] = args["aspect"]
+        pl = NarrativePlan.model_validate(raw)
+        p = save_narrative_plan(store, pl)
+        return _text_res({"ok": True, "plan_id": pl.id, "plan_path": str(p), "plan": pl.model_dump()})
+    if action == "upsert_beat":
+        return _text_res(upsert_narrative_beat(
+            store,
+            pid,
+            args["planId"],
+            args["actId"],
+            dict(args["beat"]),
+            act_title=args.get("actTitle"),
+        ))
+    if action == "compile_timeline":
+        return _text_res(compile_narrative_timeline(
+            store,
+            pid,
+            args["planId"],
+            args["timelineId"],
+            preserve_bridges=bool(args.get("preserveBridges", True)),
+            auto_duck=bool(args.get("autoDuck", True)),
+            micro_fade_sec=float(args.get("microFadeSec", 0.025)),
+        ))
+    raise ValueError(f"Ukendt narrative_plan action: '{action}'")
+
+
+def tool_dialogue_edit(args: dict) -> dict:
+    action = str(args.get("action") or "search_soundbites").strip().lower()
+    store = _get_store()
+    pid = slugify(args["projectId"])
+    if action == "search_soundbites":
+        idx = store.load_index(pid)
+        hits = search_soundbites(
+            idx,
+            query=args.get("query"),
+            clip_id=args.get("clipId"),
+            min_duration=float(args.get("minDuration", 0.25)),
+            limit=int(args.get("limit", 25)),
+        )
+        return _text_res({"ok": True, "count": len(hits), "soundbites": hits})
+    if action == "assemble_dialogue":
+        return _text_res(assemble_dialogue_timeline(
+            store,
+            pid,
+            args["timelineId"],
+            list(args.get("selections") or []),
+            j_cut_sec=float(args.get("jCutSec", -0.25)),
+            layout_mode=str(args.get("layoutMode") or "postcard"),
+            scene_name=str(args.get("sceneName") or "Dialogue"),
+            broll_covers=args.get("brollCovers"),
+            append=bool(args.get("append", False)),
+            micro_fade_sec=float(args.get("microFadeSec", 0.025)),
+        ))
+    if action == "cover_with_broll":
+        return _text_res(cover_segment_with_broll(
+            store,
+            pid,
+            args["timelineId"],
+            args["segmentId"],
+            args["brollClipId"],
+            broll_in_sec=float(args.get("brollInSec", 0.0)),
+            cover_offset_sec=float(args.get("coverOffsetSec", 0.6)),
+            cover_duration_sec=args.get("coverDurationSec"),
+            layout_mode=args.get("layoutMode"),
+            micro_fade_sec=float(args.get("microFadeSec", 0.025)),
+        ))
+    raise ValueError(f"Ukendt dialogue_edit action: '{action}'")
+
+
+def tool_narrative_qa(args: dict) -> dict:
+    action = str(args.get("action") or "validate").strip().lower()
+    store = _get_store()
+    pid = slugify(args["projectId"])
+    tid = slugify(args["timelineId"])
+    if action == "validate":
+        return _text_res(validate_narrative_qa(
+            store,
+            pid,
+            tid,
+            plan_id=args.get("planId"),
+            library_root=args.get("libraryRoot"),
+            dead_air_threshold_sec=float(args.get("deadAirThresholdSec", 1.5)),
+            max_uncovered_dialogue_sec=float(args.get("maxUncoveredDialogueSec", 8.0)),
+            strict_flash_frames=bool(args.get("strictFlashFrames", True)),
+        ))
+    if action == "auto_fix":
+        return _text_res(auto_fix_narrative_qa(
+            store,
+            pid,
+            tid,
+            plan_id=args.get("planId"),
+            library_root=args.get("libraryRoot"),
+            max_retries=int(args.get("maxRetries", 2)),
+            dead_air_threshold_sec=float(args.get("deadAirThresholdSec", 1.5)),
+            max_uncovered_dialogue_sec=float(args.get("maxUncoveredDialogueSec", 8.0)),
+        ))
+    raise ValueError(f"Ukendt narrative_qa action: '{action}'")
+
+
+# ---------- MCP værktøjs-katalog (36 tools) ----------
 TOOLS = [
     ("list_projects", "Vis alle lokale og eksternt monterede CutStudio-projekter.", {"type": "object", "properties": {}}, tool_list_projects),
     ("create_project", "Opret nyt projekt eller registrér ekstern projektmappe (f.eks. bryllupsvideo).", {
@@ -888,13 +1054,43 @@ TOOLS = [
             "query": {"type": "string"}, "uri": {"type": "string"},
             "copyMedia": {"type": "boolean"}, "resolvePaths": {"type": "boolean"}, "libraryRoot": {"type": "string"},
         }}, tool_studio_library),
-    ("bridge_span", "Tovejs BridgeSpan-kontrakt mellem CutStudio og CelStudio (export, import, status, list) med automatisk SHA-256 cache-invalidering.", {
+    ("bridge_span", "Tovejs BridgeSpan-kontrakt mellem CutStudio og CelStudio (export, import, status, list, batch_export, batch_status, batch_import) m. SHA-256 cache-invalidering.", {
         "type": "object", "required": ["action"], "properties": {
-            "action": {"type": "string", "enum": ["export", "import", "status", "list"]},
+            "action": {"type": "string", "enum": ["export", "import", "status", "list", "batch_export", "batch_status", "batch_import"]},
             "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "segmentId": {"type": "string"},
-            "spanId": {"type": "string"}, "anchorAt": {"type": "string", "enum": ["in", "mid", "out"]},
-            "allowFpsConvert": {"type": "boolean"}, "status": {"type": "string"}, "libraryRoot": {"type": "string"},
+            "segmentIds": {"type": "array", "items": {"type": "string"}}, "planId": {"type": "string"},
+            "spanId": {"type": "string"}, "spanIds": {"type": "array", "items": {"type": "string"}},
+            "batchId": {"type": "string"}, "anchorAt": {"type": "string", "enum": ["in", "mid", "out"]},
+            "allowFpsConvert": {"type": "boolean"}, "allowPartial": {"type": "boolean"},
+            "status": {"type": "string"}, "libraryRoot": {"type": "string"},
         }}, tool_bridge_span),
+    ("narrative_plan", "CutStudio v2.0 narrativ planlægning (akter, beats, pacing, B-roll & bridge inserts) m. idempotent tidslinje-kompilering.", {
+        "type": "object", "required": ["action", "projectId"], "properties": {
+            "action": {"type": "string", "enum": ["create", "get", "list", "upsert_beat", "compile_timeline"]},
+            "projectId": {"type": "string"}, "planId": {"type": "string"}, "timelineId": {"type": "string"},
+            "title": {"type": "string"}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)},
+            "aspect": {"type": "string", "enum": ["16:9", "9:16"]}, "plan": {"type": "object"},
+            "actId": {"type": "string"}, "actTitle": {"type": "string"}, "beat": {"type": "object"},
+            "preserveBridges": {"type": "boolean"}, "autoDuck": {"type": "boolean"}, "microFadeSec": {"type": "number"},
+        }}, tool_narrative_plan),
+    ("dialogue_edit", "Transskriptionsdrevet dialogklipning (search_soundbites, assemble_dialogue, cover_with_broll) med A1-udtræk og 0 dobbelt-lyd.", {
+        "type": "object", "required": ["action", "projectId"], "properties": {
+            "action": {"type": "string", "enum": ["search_soundbites", "assemble_dialogue", "cover_with_broll"]},
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "query": {"type": "string"},
+            "clipId": {"type": "string"}, "minDuration": {"type": "number"}, "limit": {"type": "integer"},
+            "selections": {"type": "array"}, "jCutSec": {"type": "number"}, "layoutMode": {"type": "string"},
+            "sceneName": {"type": "string"}, "brollCovers": {"type": "array"}, "append": {"type": "boolean"},
+            "segmentId": {"type": "string"}, "brollClipId": {"type": "string"}, "brollInSec": {"type": "number"},
+            "coverOffsetSec": {"type": "number"}, "coverDurationSec": {"type": "number"}, "microFadeSec": {"type": "number"},
+        }}, tool_dialogue_edit),
+    ("narrative_qa", "Deterministisk narrativ & teknisk QA (uafsluttede BridgeSpans, dead air, flash frames, clipping, studio://-refs) & begrænset auto_fix.", {
+        "type": "object", "required": ["action", "projectId", "timelineId"], "properties": {
+            "action": {"type": "string", "enum": ["validate", "auto_fix"]},
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "planId": {"type": "string"},
+            "libraryRoot": {"type": "string"}, "maxRetries": {"type": "integer"},
+            "deadAirThresholdSec": {"type": "number"}, "maxUncoveredDialogueSec": {"type": "number"},
+            "strictFlashFrames": {"type": "boolean"},
+        }}, tool_narrative_qa),
 ]
 
 TOOL_MAP = {name: fn for name, _, _, fn in TOOLS}

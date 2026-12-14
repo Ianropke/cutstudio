@@ -205,6 +205,7 @@ def export_fcpxml(
     )
     spine = ET.SubElement(sequence, "spine")
     first_clip_elem: ET.Element | None = None
+    first_clip_start_sec: float = 0.0
 
     for item in layout:
         seg = item["segment"]
@@ -244,6 +245,7 @@ def export_fcpxml(
 
         if first_clip_elem is None:
             first_clip_elem = ac
+            first_clip_start_sec = 0.0 if is_img else v_src_start
 
         append_crop_elem(ac, seg.crop)
 
@@ -305,6 +307,10 @@ def export_fcpxml(
                 offset=to_fcpx_time(conn_offset, timeline.fps), start=to_fcpx_time(a_src_in, timeline.fps),
                 duration=to_fcpx_time(a_dur, timeline.fps), audioRole="effects",
             )
+            if abs(seg.speed - 1.0) > 0.005:
+                atm = ET.SubElement(conn, "timeMap")
+                ET.SubElement(atm, "timept", time="0s", value=to_fcpx_time(a_src_in, timeline.fps), interp="linear")
+                ET.SubElement(atm, "timept", time=to_fcpx_time(a_dur, timeline.fps), value=to_fcpx_time(a_src_out, timeline.fps), interp="linear")
             if abs(seg.audio_gain_db) > 0.05:
                 ET.SubElement(conn, "adjust-volume", amount=f"{seg.audio_gain_db:.1f}dB")
 
@@ -312,7 +318,7 @@ def export_fcpxml(
             ET.SubElement(ac, "note").text = " | ".join(x for x in [seg.note, seg.transition_note] if x)
 
     if first_clip_elem is not None:
-        anchor_start = 0.0 if clips_map[layout[0]["segment"].clip_id].media_type == "image" else layout[0]["segment"].in_sec
+        anchor_start = first_clip_start_sec
         for marker in timeline.markers:
             ET.SubElement(
                 first_clip_elem,
@@ -347,6 +353,12 @@ def export_fcpxml(
                 alignment="center",
             )
 
+        audio_offset_sec = max(0, int(timeline.audio_start_offset_ms)) / 1000.0
+        music_cutoff = (
+            max(0.0, total_dur - timeline.planned_silent_tail_sec)
+            if timeline.planned_silent_tail_sec > 0.0
+            else None
+        )
         track_specs = [
             (timeline.a1_voiceover, "-2", "dialogue"),
             (timeline.a2_sfx, "-3", "effects"),
@@ -355,19 +367,28 @@ def export_fcpxml(
         for group, lane, role in track_specs:
             for aclip in group:
                 rid = asset_ids[f"audio::{aclip.id}"]
+                eff_in = aclip.in_sec + (audio_offset_sec if role == "music" else 0.0)
                 dur = (aclip.out_sec - aclip.in_sec) if aclip.out_sec else max(0.5, total_dur - aclip.timeline_start_sec)
-                elem = ET.SubElement(
-                    first_clip_elem,
-                    "asset-clip",
-                    ref=rid,
-                    lane=lane,
-                    name=aclip.id,
-                    offset=to_fcpx_time(anchor_start + aclip.timeline_start_sec, timeline.fps),
-                    start=to_fcpx_time(aclip.in_sec, timeline.fps),
-                    duration=to_fcpx_time(dur, timeline.fps),
-                    audioRole=role,
-                )
-                _append_audio_adjust_volume(elem, aclip, aclip.in_sec, timeline.fps)
+                if role == "music" and music_cutoff is not None:
+                    if aclip.timeline_start_sec >= music_cutoff - 1e-3:
+                        continue
+                    dur = min(dur, max(1.0 / timeline.fps, music_cutoff - aclip.timeline_start_sec))
+                ac_attrs = {
+                    "ref": rid,
+                    "lane": lane,
+                    "name": aclip.id,
+                    "offset": to_fcpx_time(anchor_start + aclip.timeline_start_sec, timeline.fps),
+                    "start": to_fcpx_time(eff_in, timeline.fps),
+                    "duration": to_fcpx_time(dur, timeline.fps),
+                    "audioRole": role,
+                }
+                if role == "music" and timeline.mute_music_track_on_export:
+                    ac_attrs["enabled"] = "0"
+                elem = ET.SubElement(first_clip_elem, "asset-clip", **ac_attrs)
+                if role == "music" and timeline.mute_music_track_on_export:
+                    ET.SubElement(elem, "adjust-volume", amount="-96dB")
+                else:
+                    _append_audio_adjust_volume(elem, aclip, eff_in, timeline.fps)
 
     ET.indent(fcpxml, space="  ")
     xml_body = ET.tostring(fcpxml, encoding="unicode")
@@ -457,16 +478,29 @@ def export_otio(
         for m in timeline.markers
     ]
 
+    audio_offset_sec = max(0, int(timeline.audio_start_offset_ms)) / 1000.0
+    music_cutoff = (
+        max(0.0, total_dur - timeline.planned_silent_tail_sec)
+        if timeline.planned_silent_tail_sec > 0.0
+        else None
+    )
+
     def build_audio_track(name: str, aclips: list[AudioClip]) -> dict:
         children = []
         cursor = 0.0
+        is_music = name == "A3_Music"
         for ac in sorted(aclips, key=lambda c: c.timeline_start_sec):
+            dur = (ac.out_sec - ac.in_sec) if ac.out_sec else max(0.5, total_dur - ac.timeline_start_sec)
+            if is_music and music_cutoff is not None:
+                if ac.timeline_start_sec >= music_cutoff - 1e-3:
+                    continue
+                dur = min(dur, max(1.0 / fps, music_cutoff - ac.timeline_start_sec))
+            eff_in = ac.in_sec + (audio_offset_sec if is_music else 0.0)
             if ac.timeline_start_sec > cursor + 0.02:
                 children.append({
                     "OTIO_SCHEMA": "Gap.1",
                     "source_range": _otio_range(0.0, ac.timeline_start_sec - cursor, fps),
                 })
-            dur = (ac.out_sec - ac.in_sec) if ac.out_sec else max(0.5, total_dur - ac.timeline_start_sec)
             if ac.source_path.startswith("preset:"):
                 pname = ac.source_path.split(":", 1)[1]
                 url = (project_root / ".audio_cache" / f"sfx_{pname}.wav").resolve().as_uri()
@@ -475,11 +509,12 @@ def export_otio(
             children.append({
                 "OTIO_SCHEMA": "Clip.2",
                 "name": ac.id,
-                "source_range": _otio_range(ac.in_sec, dur, fps),
+                "source_range": _otio_range(eff_in, dur, fps),
                 "media_reference": {"OTIO_SCHEMA": "ExternalReference.1", "target_url": url},
                 "metadata": {
                     "cutstudio": {
                         "gain_db": ac.gain_db,
+                        "muted": bool(is_music and timeline.mute_music_track_on_export),
                         "fade_in_sec": ac.fade_in_sec,
                         "fade_out_sec": ac.fade_out_sec,
                         "volume_keyframes": [k.model_dump() for k in ac.volume_keyframes],
@@ -516,11 +551,15 @@ def export_otio(
         },
         "metadata": {
             "cutstudio": {
+                "fps": timeline.fps,
                 "aspect_ratio": timeline.aspect_ratio,
                 "width": timeline.width,
                 "height": timeline.height,
                 "look_lut": timeline.look_lut,
                 "film_grain": timeline.film_grain,
+                "audio_start_offset_ms": timeline.audio_start_offset_ms,
+                "mute_music_track_on_export": timeline.mute_music_track_on_export,
+                "planned_silent_tail_sec": timeline.planned_silent_tail_sec,
                 "description": timeline.description,
             }
         },

@@ -29,6 +29,9 @@ rsync -a --delete \
   --exclude .segment_cache \
   --exclude .audio_cache \
   --exclude .thumb_cache \
+  --exclude .rollback \
+  --exclude .scouting \
+  --exclude .DS_Store \
   --exclude bin \
   --exclude dist \
   --exclude projects \

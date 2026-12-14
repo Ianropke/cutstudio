@@ -90,7 +90,8 @@ def test_mcp_stdio_handshake_search_edit_inspect_qa_render_and_export(tmp_path: 
 
     resps = {r["id"]: r for r in _rpc(msgs, tmp_path)}
     assert resps[1]["result"]["serverInfo"]["name"] == "cutstudio"
-    assert len(resps[2]["result"]["tools"]) == 33
+    assert resps[1]["result"]["serverInfo"]["version"] == "2.0.0"
+    assert len(resps[2]["result"]["tools"]) == 36
 
     ingest_res = json.loads(resps[3]["result"]["content"][0]["text"])
     assert ingest_res["total_clips"] == 2
