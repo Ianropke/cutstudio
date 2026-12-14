@@ -10,6 +10,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
+from cutstudio.studio_fabric import heavy_compute_guard
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -87,7 +89,8 @@ def segment_subject_mask(
         if all_instances:
             cmd.append("all")
         try:
-            proc = subprocess.run(cmd, input=im_rgb.tobytes(), capture_output=True, timeout=30)
+            with heavy_compute_guard("foreground_matte", studio="cutstudio"):
+                proc = subprocess.run(cmd, input=im_rgb.tobytes(), capture_output=True, timeout=30)
             if proc.returncode == 0 and len(proc.stdout) == w * h:
                 cand = Image.frombytes("L", (w, h), proc.stdout)
                 ratio = float((np.asarray(cand) > 96).mean())

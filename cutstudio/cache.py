@@ -77,6 +77,7 @@ def compute_segment_cache_key(
             "stabilize_smoothing": seg.stabilize_smoothing,
             "video_override": seg.video_override,
             "video_override_offset_sec": seg.video_override_offset_sec,
+            "video_override_is_timeline_speed": seg.video_override_is_timeline_speed,
             "panels": panel_fps,
         },
     }
@@ -101,6 +102,16 @@ class SegmentCache:
             os.utime(p, None)
             return p
         return None
+
+    def invalidate(self, key: str) -> bool:
+        p = self.path_for(key)
+        if p.exists():
+            try:
+                p.unlink()
+                return True
+            except OSError:
+                return False
+        return False
 
     def put(self, key: str, rendered_file: Path) -> Path:
         dst = self.path_for(key)

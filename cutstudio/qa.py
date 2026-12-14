@@ -68,12 +68,13 @@ def validate_timeline_qa(
                     )
                 )
 
-        if tl_dur < 0.16:
+        min_flash_dur = 4.0 / max(1.0, timeline.fps)
+        if tl_dur < min_flash_dur - 1e-4:
             issues.append(
                 QAIssue(
                     severity="warning",
                     code="flash_frame",
-                    message=f"Segment '{seg.id}' varer kun {tl_dur:.2f}s (< 4 frames ved 25 fps).",
+                    message=f"Segment '{seg.id}' varer kun {tl_dur:.2f}s (< 4 frames ved {int(round(timeline.fps))} fps).",
                     target_id=seg.id,
                     time_sec=tl_start,
                 )
@@ -169,7 +170,15 @@ def validate_timeline_qa(
                     )
                 )
 
-    if check_music_silence:
+    if timeline.mute_music_track_on_export:
+        issues.append(
+            QAIssue(
+                severity="info",
+                code="music_muted_on_export",
+                message="A3 musikspor udelades deterministisk ved eksport (mute_music_track_on_export=True).",
+            )
+        )
+    elif check_music_silence:
         for mclip in timeline.a3_music:
             if mclip.source_path.startswith("preset:"):
                 continue
@@ -192,6 +201,31 @@ def validate_timeline_qa(
                         )
                 except Exception:
                     pass
+
+    if timeline.planned_silent_tail_sec > 0.0:
+        tail_start = max(0.0, timeline.total_duration_sec - timeline.planned_silent_tail_sec)
+        issues.append(
+            QAIssue(
+                severity="info",
+                code="planned_silent_tail",
+                message=(
+                    f"Planlagt stille eftertekst-hale på {timeline.planned_silent_tail_sec:.2f}s "
+                    f"(musik afskæres ved {tail_start:.2f}s)."
+                ),
+                time_sec=tail_start,
+            )
+        )
+        for sclip in timeline.a2_sfx:
+            if sclip.timeline_start_sec >= tail_start - 1e-3:
+                issues.append(
+                    QAIssue(
+                        severity="warning",
+                        code="audio_in_silent_tail",
+                        message=f"SFX '{sclip.id}' starter ved {sclip.timeline_start_sec:.2f}s inde i den planlagte stille hale (>= {tail_start:.2f}s).",
+                        target_id=sclip.id,
+                        time_sec=sclip.timeline_start_sec,
+                    )
+                )
 
     # 4. Eventuel 16:9 <-> 9:16 paritetskontrol
     if sibling_timeline is not None:

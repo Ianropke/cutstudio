@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from typing import Literal
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from cutstudio.studio_fabric import validate_fps
 
 
 def format_tc(seconds: float, fps: float = 25.0) -> str:
@@ -153,6 +155,9 @@ class VideoSegment(BaseModel):
     stabilize_smoothing: int = Field(default=16, ge=1, le=60)
     video_override: str | None = None
     video_override_offset_sec: float = Field(default=0.0, ge=0.0)
+    video_override_is_timeline_speed: bool = False
+    bridge_span_id: str | None = None
+    library_refs: list[str] = Field(default_factory=list)
     companion_panels: list[CompanionPanel] = Field(default_factory=list)
     use_source_audio: bool = True
     audio_gain_db: float = 0.0
@@ -239,6 +244,14 @@ class Timeline(BaseModel):
     look_lut: str | None = None
     film_grain: float = Field(default=0.0, ge=0.0, le=12.0)
     default_stabilize: bool = False
+    audio_start_offset_ms: int = Field(default=0, ge=0)
+    mute_music_track_on_export: bool = False
+    planned_silent_tail_sec: float = Field(default=0.0, ge=0.0)
+
+    @field_validator("fps")
+    @classmethod
+    def check_fps(cls, v: float) -> float:
+        return float(validate_fps(v, default=25))
 
     @model_validator(mode="after")
     def sync_dimensions(self) -> "Timeline":
@@ -296,6 +309,12 @@ class ProjectConfig(BaseModel):
     )
     safe_zone_preset: Literal["instagram_9x16", "cinema_16x9", "none"] = "instagram_9x16"
     read_only_edits: bool = False
+    library_refs: list[str] = Field(default_factory=list)
+
+    @field_validator("default_fps")
+    @classmethod
+    def check_default_fps(cls, v: float) -> float:
+        return float(validate_fps(v, default=25))
 
 
 class QAIssue(BaseModel):

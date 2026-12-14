@@ -20,6 +20,8 @@ if str(ROOT) not in sys.path:
 from cutstudio import __version__
 from cutstudio.audio_mix import generate_auto_duck_keyframes
 from cutstudio.beats import analyze_music_profile
+from cutstudio.bridge import export_bridge_span, import_bridge_span
+from cutstudio.cache import SegmentCache
 from cutstudio.exporters import export_fcpxml, export_otio, export_srt
 from cutstudio.ingest import ingest_directory
 from cutstudio.inspect import (
@@ -44,6 +46,13 @@ from cutstudio.schema import (
     quantize_to_fps,
 )
 from cutstudio.search import search_clips
+from cutstudio.studio_fabric import (
+    ALLOWED_FPS,
+    ASSET_TYPES,
+    BridgeSpanStore,
+    StudioLibrary,
+    validate_fps,
+)
 from cutstudio.transcript_edit import build_interview_segments
 
 
@@ -102,7 +111,7 @@ def tool_create_project(args: dict) -> dict:
             name=args["name"],
             project_id=args.get("projectId"),
             description=args.get("description", ""),
-            default_fps=float(args.get("fps", 25.0)),
+            default_fps=float(validate_fps(args.get("fps"), default=25)),
             default_aspect=args.get("aspect", "16:9"),
         )
     return _text_res({"ok": True, "project": cfg.model_dump(), "root": str(store.resolve_project_root(cfg.id))})
@@ -112,13 +121,16 @@ def tool_get_project_state(args: dict) -> dict:
     store = _get_store()
     pid = args["projectId"]
     cfg = store.get_config(pid)
+    root = store.resolve_project_root(pid)
     idx = store.load_index(pid)
     tls = store.list_timelines(pid)
     return _text_res({
         "project": cfg.model_dump(),
-        "root": str(store.resolve_project_root(pid)),
+        "root": str(root),
         "indexed_clips": len(idx.clips),
         "timelines": tls,
+        "segment_cache": SegmentCache(root / ".segment_cache").stats(),
+        "studio_library": StudioLibrary().status(cutstudio_workspace=store.workspace_root),
     })
 
 
@@ -196,12 +208,15 @@ def tool_create_timeline(args: dict) -> dict:
         name=args.get("name") or tid,
         version=args.get("version", "v01"),
         description=args.get("description", ""),
-        fps=float(args.get("fps", cfg.default_fps)),
+        fps=float(validate_fps(args.get("fps"), default=int(round(cfg.default_fps or 25)))),
         aspect_ratio=aspect,
         width=w,
         height=h,
         look_lut=args.get("lookLut", cfg.default_lut),
         film_grain=float(args.get("filmGrain", 0.0)),
+        audio_start_offset_ms=int(args.get("audioStartOffsetMs", 0)),
+        mute_music_track_on_export=bool(args.get("muteMusicOnExport", False)),
+        planned_silent_tail_sec=float(args.get("silentTailMs", 0)) / 1000.0 if args.get("silentTailMs") is not None else float(args.get("plannedSilentTailSec", 0.0)),
     )
     return _text_res(_save_and_summarize(store, pid, tid, tl))
 
@@ -253,6 +268,10 @@ def tool_trim_segment(args: dict) -> dict:
         ("stabilize", "stabilize"),
         ("zoomStart", "zoom_start"),
         ("zoomEnd", "zoom_end"),
+        ("videoOverride", "video_override"),
+        ("videoOverrideOffsetSec", "video_override_offset_sec"),
+        ("videoOverrideIsTimelineSpeed", "video_override_is_timeline_speed"),
+        ("libraryRefs", "library_refs"),
         ("note", "note"),
     ):
         if k_arg in args and args[k_arg] is not None:
@@ -340,6 +359,7 @@ def tool_assemble_timelines(args: dict) -> dict:
         look_lut=args.get("lookLut"),
         film_grain=float(args.get("filmGrain", 0.0)),
         music_clip=music_clip,
+        fps=float(validate_fps(args["fps"])) if args.get("fps") is not None else None,
     )
     prev = None
     try:
@@ -432,6 +452,7 @@ def tool_inspect_cut_strip(args: dict) -> dict:
     store = _get_store()
     pid = args["projectId"]
     root = store.resolve_project_root(pid)
+    cfg = store.get_config(pid)
     idx = store.load_index(pid)
     clip = idx.by_id().get(args["clipId"])
     if clip is None:
@@ -440,21 +461,25 @@ def tool_inspect_cut_strip(args: dict) -> dict:
     center = float(args["centerSec"])
     step = float(args.get("stepSec", 0.16))
     count = min(16, max(1, int(args.get("count", 12))))
-    im = render_strip_image(clip, root, center_sec=center, step_sec=step, count=count, crop=crop)
-    return _img_res(im, f"Cut-stribe for '{clip.clip_id}' omkring {center:.2f}s (step {step:.2f}s)")
+    fps = float(validate_fps(args.get("fps"), default=int(round(cfg.default_fps or 25))))
+    im = render_strip_image(clip, root, center_sec=center, step_sec=step, count=count, fps=fps, crop=crop)
+    return _img_res(im, f"Cut-stribe for '{clip.clip_id}' omkring {center:.2f}s (step {step:.2f}s, {int(fps)} fps)")
 
 
 def tool_compare_cut_transition(args: dict) -> dict:
     store = _get_store()
     pid = args["projectId"]
     root = store.resolve_project_root(pid)
+    cfg = store.get_config(pid)
     clips_map = store.load_index(pid).by_id()
     ca = clips_map.get(args["clipA"])
     cb = clips_map.get(args["clipB"])
     if ca is None or cb is None:
         raise KeyError("clipA eller clipB ikke fundet i clips_index.")
+    fps = float(validate_fps(args.get("fps"), default=int(round(cfg.default_fps or 25))))
     im = render_compare_image(
         ca, float(args["timeA"]), cb, float(args["timeB"]), root,
+        fps=fps,
         crop_a=CropBox.model_validate(args["cropA"]) if args.get("cropA") else None,
         crop_b=CropBox.model_validate(args["cropB"]) if args.get("cropB") else None,
     )
@@ -478,6 +503,19 @@ def tool_render_timeline_storyboard(args: dict) -> dict:
 def tool_extract_frame_anchor(args: dict) -> dict:
     store = _get_store()
     pid = args["projectId"]
+    if args.get("createBridgeSpan") and args.get("timelineId") and args.get("segmentId"):
+        res = export_bridge_span(
+            store,
+            pid,
+            args["timelineId"],
+            args["segmentId"],
+            span_id=args.get("spanId"),
+            library_root=args.get("libraryRoot"),
+        )
+        clip = store.load_index(pid).by_id().get(res["span"]["source"]["clipId"])
+        root = store.resolve_project_root(pid)
+        im, _ = extract_frame_anchor(clip, res["span"]["source"]["inSec"], root)
+        return _img_res(im, json.dumps(res, ensure_ascii=False, indent=2))
     root = store.resolve_project_root(pid)
     clip = store.load_index(pid).by_id().get(args["clipId"])
     if clip is None:
@@ -536,6 +574,7 @@ def tool_build_freeze_sketch(args: dict) -> dict:
     store = _get_store()
     pid = args["projectId"]
     root = store.resolve_project_root(pid)
+    cfg = store.get_config(pid)
     clip = store.load_index(pid).by_id().get(args["clipId"])
     if clip is None:
         raise KeyError(f"Ukendt clip_id: '{args['clipId']}'")
@@ -543,14 +582,16 @@ def tool_build_freeze_sketch(args: dict) -> dict:
     out_rel = args.get("outRelPath") or f"processed/freeze_sketch/{slugify(clip.clip_id)}_{int(float(args['atSec'])*100)}.mp4"
     out_p = safe_subpath(root, out_rel)
     store.assert_writable(pid, out_p, is_edit=False)
+    fps = float(validate_fps(args.get("fps"), default=int(round(cfg.default_fps or 25))))
     build_freeze_sketch_clip(
         vp,
         at_sec=float(args["atSec"]),
         hold_sec=float(args.get("holdSec", 2.0)),
         out_mp4=out_p,
+        fps=fps,
         caption=args.get("caption"),
     )
-    return _text_res({"ok": True, "out_path": str(out_p), "relative_path": out_rel})
+    return _text_res({"ok": True, "out_path": str(out_p), "relative_path": out_rel, "fps": fps})
 
 
 def tool_validate_timeline_qa(args: dict) -> dict:
@@ -591,6 +632,10 @@ def tool_render_timeline(args: dict) -> dict:
         use_cache=bool(args.get("useCache", True)),
         workers=int(args.get("workers", 2)),
         target_lufs=(float(args["targetLufs"]) if args.get("targetLufs") is not None else None),
+        mute_music_on_export=args.get("muteMusicOnExport"),
+        audio_start_offset_ms=args.get("audioStartOffsetMs"),
+        silent_tail_ms=args.get("silentTailMs"),
+        strip_audio=bool(args.get("stripAudio", False)),
     )
     return _text_res(res.model_dump())
 
@@ -621,13 +666,82 @@ def tool_export_interchange(args: dict) -> dict:
     return _text_res({"ok": True, "exports": written})
 
 
-# ---------- MCP værktøjs-katalog (31 tools) ----------
+def tool_studio_library(args: dict) -> dict:
+    action = str(args.get("action") or "status").strip().lower()
+    store = _get_store()
+    lib = StudioLibrary(args.get("libraryRoot"))
+    if action == "status":
+        return _text_res(lib.status(cutstudio_workspace=store.workspace_root))
+    if action == "list":
+        items = lib.list_assets(
+            asset_type=args.get("assetType"),
+            query=args.get("query"),
+            resolve_paths=bool(args.get("resolvePaths", False)),
+        )
+        return _text_res({"ok": True, "count": len(items), "items": items})
+    if action == "get":
+        return _text_res(lib.get(
+            args["assetType"],
+            args["assetId"],
+            resolve_paths=bool(args.get("resolvePaths", True)),
+        ))
+    if action == "upsert":
+        doc = lib.upsert(
+            args["assetType"],
+            args["payload"],
+            copy_media=bool(args.get("copyMedia", False)),
+        )
+        return _text_res({"ok": True, "asset": doc})
+    if action == "delete":
+        return _text_res({"ok": True, "deleted": lib.delete(args["assetType"], args["assetId"])})
+    if action == "resolve":
+        return _text_res(lib.resolve_ref(args["uri"]))
+    raise ValueError(f"Ukendt studio_library action: '{action}'")
+
+
+def tool_bridge_span(args: dict) -> dict:
+    action = str(args.get("action") or "status").strip().lower()
+    store = _get_store()
+    lib_root = args.get("libraryRoot")
+    if action == "export":
+        return _text_res(export_bridge_span(
+            store,
+            args["projectId"],
+            args["timelineId"],
+            args["segmentId"],
+            span_id=args.get("spanId"),
+            library_root=lib_root,
+            anchor_at=str(args.get("anchorAt") or "in"),
+        ))
+    if action == "import":
+        return _text_res(import_bridge_span(
+            store,
+            args["projectId"],
+            args["spanId"],
+            timeline_id=args.get("timelineId"),
+            segment_id=args.get("segmentId"),
+            allow_fps_convert=bool(args.get("allowFpsConvert", False)),
+            library_root=lib_root,
+        ))
+    bstore = BridgeSpanStore(lib_root)
+    if action == "list":
+        spans = bstore.list_spans(status=args.get("status"), project_id=args.get("projectId"))
+        return _text_res({"ok": True, "count": len(spans), "spans": spans})
+    if action == "status":
+        if args.get("spanId"):
+            return _text_res({"ok": True, "span": bstore.load_span(args["spanId"])})
+        spans = bstore.list_spans(status=args.get("status"), project_id=args.get("projectId"))
+        return _text_res({"ok": True, "count": len(spans), "spans": spans})
+    raise ValueError(f"Ukendt bridge_span action: '{action}'")
+
+
+# ---------- MCP værktøjs-katalog (33 tools) ----------
 TOOLS = [
     ("list_projects", "Vis alle lokale og eksternt monterede CutStudio-projekter.", {"type": "object", "properties": {}}, tool_list_projects),
     ("create_project", "Opret nyt projekt eller registrér ekstern projektmappe (f.eks. bryllupsvideo).", {
         "type": "object", "required": ["name"], "properties": {
             "name": {"type": "string"}, "projectId": {"type": "string"}, "externalPath": {"type": "string"},
-            "description": {"type": "string"}, "fps": {"type": "number"}, "aspect": {"type": "string", "enum": ["16:9", "9:16"]}, "readOnlyEdits": {"type": "boolean"},
+            "description": {"type": "string"}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)}, "aspect": {"type": "string", "enum": ["16:9", "9:16"]}, "readOnlyEdits": {"type": "boolean"},
         }}, tool_create_project),
     ("get_project_state", "Hent projektkonfiguration, antal råklip og alle tidslinjer.", {
         "type": "object", "required": ["projectId"], "properties": {"projectId": {"type": "string"}}}, tool_get_project_state),
@@ -649,7 +763,8 @@ TOOLS = [
     ("create_timeline", "Opret ny tom tidslinje (16:9 eller 9:16).", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "name": {"type": "string"},
-            "version": {"type": "string"}, "aspect": {"type": "string", "enum": ["16:9", "9:16"]}, "fps": {"type": "number"}, "description": {"type": "string"},
+            "version": {"type": "string"}, "aspect": {"type": "string", "enum": ["16:9", "9:16"]}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)}, "description": {"type": "string"},
+            "audioStartOffsetMs": {"type": "integer"}, "muteMusicOnExport": {"type": "boolean"}, "silentTailMs": {"type": "integer"},
         }}, tool_create_timeline),
     ("upsert_segment", "Indsæt eller opdatér et V1 VideoSegment med Pydantic-validering og automatisk snapshot.", {
         "type": "object", "required": ["projectId", "timelineId", "segment"], "properties": {
@@ -662,7 +777,9 @@ TOOLS = [
             "layoutMode": {"type": "string"}, "audioGainDb": {"type": "number"}, "audioInOffset": {"type": "number"},
             "audioOutOffset": {"type": "number"}, "transitionIn": {"type": "string"},
             "gamma": {"type": "number"}, "brightness": {"type": "number"}, "stabilize": {"type": "boolean"},
-            "zoomStart": {"type": "number"}, "zoomEnd": {"type": "number"}, "note": {"type": "string"},
+            "zoomStart": {"type": "number"}, "zoomEnd": {"type": "number"},
+            "videoOverride": {"type": "string"}, "videoOverrideOffsetSec": {"type": "number"},
+            "videoOverrideIsTimelineSpeed": {"type": "boolean"}, "libraryRefs": {"type": "array"}, "note": {"type": "string"},
         }}, tool_trim_segment),
     ("split_segment", "Split ét V1-segment i to præcist ved tidslinje-tidspunktet atTimelineSec.", {
         "type": "object", "required": ["projectId", "timelineId", "segmentId", "atTimelineSec"], "properties": {
@@ -685,7 +802,7 @@ TOOLS = [
         "type": "object", "required": ["projectId", "outTimelineId", "scenes"], "properties": {
             "projectId": {"type": "string"}, "outTimelineId": {"type": "string"}, "scenes": {"type": "array"},
             "name": {"type": "string"}, "version": {"type": "string"}, "aspect": {"type": "string", "enum": ["16:9", "9:16"]},
-            "description": {"type": "string"}, "lookLut": {"type": "string"}, "filmGrain": {"type": "number"}, "musicClip": {"type": "object"},
+            "description": {"type": "string"}, "lookLut": {"type": "string"}, "filmGrain": {"type": "number"}, "musicClip": {"type": "object"}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)},
         }}, tool_assemble_timelines),
     ("clone_aspect_variant", "Konvertér en tidslinje mellem 16:9 og 9:16 med automatisk layout-tilpasning.", {
         "type": "object", "required": ["projectId", "sourceTimelineId", "outTimelineId", "targetAspect"], "properties": {
@@ -712,20 +829,21 @@ TOOLS = [
     ("inspect_cut_strip", "Render 12-frame kontaktark omkring tidspunkt (returnerer inline PNG til visuel inspektion).", {
         "type": "object", "required": ["projectId", "clipId", "centerSec"], "properties": {
             "projectId": {"type": "string"}, "clipId": {"type": "string"}, "centerSec": {"type": "number"},
-            "stepSec": {"type": "number"}, "count": {"type": "integer"}, "crop": {"type": "object"},
+            "stepSec": {"type": "number"}, "count": {"type": "integer"}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)}, "crop": {"type": "object"},
         }}, tool_inspect_cut_strip),
     ("compare_cut_transition", "Sidestil udgangsframe A og indgangsframe B i inline PNG til match-cut vurdering.", {
         "type": "object", "required": ["projectId", "clipA", "timeA", "clipB", "timeB"], "properties": {
             "projectId": {"type": "string"}, "clipA": {"type": "string"}, "timeA": {"type": "number"},
-            "clipB": {"type": "string"}, "timeB": {"type": "number"}, "cropA": {"type": "object"}, "cropB": {"type": "object"},
+            "clipB": {"type": "string"}, "timeB": {"type": "number"}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)}, "cropA": {"type": "object"}, "cropB": {"type": "object"},
         }}, tool_compare_cut_transition),
     ("render_timeline_storyboard", "Render visuelt storyboard-kontaktark af hele tidslinjen (inline PNG).", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "maxThumbs": {"type": "integer"}, "cols": {"type": "integer"},
         }}, tool_render_timeline_storyboard),
     ("extract_frame_anchor", "Udtræk reference-frame (inline PNG) + farvepalet/lysprofil til match cut eller Google Flow.", {
-        "type": "object", "required": ["projectId", "clipId"], "properties": {
+        "type": "object", "required": ["projectId"], "properties": {
             "projectId": {"type": "string"}, "clipId": {"type": "string"}, "timeSec": {"type": "number"}, "outRelPath": {"type": "string"},
+            "timelineId": {"type": "string"}, "segmentId": {"type": "string"}, "createBridgeSpan": {"type": "boolean"}, "spanId": {"type": "string"}, "libraryRoot": {"type": "string"},
         }}, tool_extract_frame_anchor),
     ("build_interview_cut", "Byg stramme J-cut interview-segmenter ud fra Whisper-transskription eller tidsspand.", {
         "type": "object", "required": ["projectId", "timelineId", "selections"], "properties": {
@@ -740,7 +858,7 @@ TOOLS = [
     ("build_freeze_sketch", "Skab en akvarel/blæk Freeze-Sketch MP4 fra en valgt videoramme klar som video_override.", {
         "type": "object", "required": ["projectId", "clipId", "atSec"], "properties": {
             "projectId": {"type": "string"}, "clipId": {"type": "string"}, "atSec": {"type": "number"},
-            "holdSec": {"type": "number"}, "caption": {"type": "string"}, "outRelPath": {"type": "string"},
+            "holdSec": {"type": "number"}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)}, "caption": {"type": "string"}, "outRelPath": {"type": "string"},
         }}, tool_build_freeze_sketch),
     ("validate_timeline_qa", "Kør pre-render QA-gate (manglende filer, jump-cuts, Safe Zones, indledende musikstilhed, paritet).", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
@@ -751,15 +869,32 @@ TOOLS = [
             "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "action": {"type": "string", "enum": ["diff", "undo"]},
             "otherTimelineId": {"type": "string"},
         }}, tool_undo_or_diff_timeline),
-    ("render_timeline", "Render tidslinje til 25 fps H.264 MP4 med content-addressed segment-cache og parallel eksekvering.", {
+    ("render_timeline", "Render tidslinje til 24/25/30 fps H.264 MP4 med content-addressed segment-cache og parallel eksekvering.", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "useOriginals": {"type": "boolean"},
             "useCache": {"type": "boolean"}, "workers": {"type": "integer"}, "targetLufs": {"type": "number"},
+            "muteMusicOnExport": {"type": "boolean"}, "audioStartOffsetMs": {"type": "integer"},
+            "silentTailMs": {"type": "integer"}, "stripAudio": {"type": "boolean"},
         }}, tool_render_timeline),
     ("export_interchange", "Eksportér tidslinje til FCPXML 1.10 (DaVinci Resolve m/volume-keyframes, titler & markers), OTIO og/eller SRT undertekster.", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "format": {"type": "string", "enum": ["fcpxml", "otio", "srt", "both", "all"]},
         }}, tool_export_interchange),
+    ("studio_library", "Administrér Shared Studio Library (~/StudioLibrary) på tværs af CutStudio og CelStudio samt resource-status.", {
+        "type": "object", "required": ["action"], "properties": {
+            "action": {"type": "string", "enum": ["status", "list", "get", "upsert", "delete", "resolve"]},
+            "assetType": {"type": "string", "enum": list(ASSET_TYPES)},
+            "assetId": {"type": "string"}, "payload": {"type": "object"},
+            "query": {"type": "string"}, "uri": {"type": "string"},
+            "copyMedia": {"type": "boolean"}, "resolvePaths": {"type": "boolean"}, "libraryRoot": {"type": "string"},
+        }}, tool_studio_library),
+    ("bridge_span", "Tovejs BridgeSpan-kontrakt mellem CutStudio og CelStudio (export, import, status, list) med automatisk SHA-256 cache-invalidering.", {
+        "type": "object", "required": ["action"], "properties": {
+            "action": {"type": "string", "enum": ["export", "import", "status", "list"]},
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "segmentId": {"type": "string"},
+            "spanId": {"type": "string"}, "anchorAt": {"type": "string", "enum": ["in", "mid", "out"]},
+            "allowFpsConvert": {"type": "boolean"}, "status": {"type": "string"}, "libraryRoot": {"type": "string"},
+        }}, tool_bridge_span),
 ]
 
 TOOL_MAP = {name: fn for name, _, _, fn in TOOLS}

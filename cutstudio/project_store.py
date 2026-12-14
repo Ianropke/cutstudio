@@ -300,7 +300,19 @@ class ProjectStore:
                 continue
             sa, sb = map_a[sid], map_b[sid]
             changes: dict = {}
-            for fld in ("clip_id", "in_sec", "out_sec", "speed", "layout_mode", "audio_gain_db", "transition_in"):
+            for fld in (
+                "clip_id",
+                "in_sec",
+                "out_sec",
+                "speed",
+                "layout_mode",
+                "audio_gain_db",
+                "transition_in",
+                "video_override",
+                "video_override_offset_sec",
+                "video_override_is_timeline_speed",
+                "bridge_span_id",
+            ):
                 va, vb = getattr(sa, fld), getattr(sb, fld)
                 if va != vb:
                     changes[fld] = {"from": va, "to": vb}

@@ -26,6 +26,7 @@ from cutstudio.schema import (
     VolumeKeyframe,
     validate_timeline_against_index,
 )
+from cutstudio.studio_fabric import recommended_render_workers
 
 XFADE_TRANSITION_MAP = {
     "whip_left": "slideleft",
@@ -380,7 +381,7 @@ def _render_single_v1_segment(
     r_prefix = rotate_filter_prefix(seg.rotate_deg)
     c_prefix = crop_filter_prefix(seg.crop)
 
-    if clip.media_type == "image":
+    if clip.media_type == "image" and not seg.video_override:
         vf = f"{r_prefix}{c_prefix}fps={timeline.fps:.3f},{vf_layout},format=yuv420p"
         cmd = [
             get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
@@ -390,14 +391,18 @@ def _render_single_v1_segment(
         ]
     else:
         eff_in_sec = seg.in_sec
+        eff_speed = seg.speed
+        src_dur = seg.out_sec - seg.in_sec
         if seg.video_override:
             ov_path = resolve_project_path(project_root, seg.video_override)
             if not ov_path.exists():
                 raise FileNotFoundError(f"video_override ikke fundet for '{seg.id}': {ov_path}")
             media_path = ov_path
             eff_in_sec = max(0.0, seg.in_sec - seg.video_override_offset_sec)
+            if seg.video_override_is_timeline_speed:
+                src_dur = tl_dur
+                eff_speed = 1.0
 
-        src_dur = seg.out_sec - seg.in_sec
         do_stab = can_stab and (seg.stabilize if seg.stabilize is not None else timeline.default_stabilize)
         if do_stab:
             stab_path = stabilize_segment_video(
@@ -409,10 +414,10 @@ def _render_single_v1_segment(
 
         fps_stage = (
             f"minterpolate=fps={timeline.fps:.3f}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"
-            if seg.optical_flow and seg.speed < 0.7 and has_filter("minterpolate")
+            if seg.optical_flow and eff_speed < 0.7 and has_filter("minterpolate")
             else f"fps={timeline.fps:.3f}"
         )
-        vf = f"{r_prefix}{c_prefix}setpts=(PTS-STARTPTS)/{seg.speed:.6f},{fps_stage},{vf_layout},format=yuv420p"
+        vf = f"{r_prefix}{c_prefix}setpts=(PTS-STARTPTS)/{eff_speed:.6f},{fps_stage},{vf_layout},format=yuv420p"
         cmd = [
             get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
             *in_args, "-an", "-vf", vf, "-t", f"{tl_dur:.4f}",
@@ -488,11 +493,15 @@ def render_timeline(
     out_mp4: Path,
     use_originals: bool = False,
     use_cache: bool = True,
-    workers: int = 2,
+    workers: int | None = 2,
     target_lufs: float | None = None,
     progress_cb: Callable[[str, int, int, str], None] | None = None,
+    mute_music_on_export: bool | None = None,
+    audio_start_offset_ms: int | None = None,
+    silent_tail_ms: int | None = None,
+    strip_audio: bool = False,
 ) -> RenderResult:
-    """Render tidslinje til 25 fps H.264 MP4 med content-addressed segment-cache og parallel eksekvering."""
+    """Render tidslinje til 24/25/30 fps H.264 MP4 med content-addressed segment-cache og parallel eksekvering."""
     t_start = time.monotonic()
     errors = validate_timeline_against_index(timeline, index)
     if errors:
@@ -529,7 +538,7 @@ def render_timeline(
             progress_cb("segments", cache_hits, n_segs, f"Cache hit: {cache_hits}/{n_segs} segmenter genbrugt.")
 
         cache_misses = len(pending_jobs)
-        max_w = max(1, min(4, int(workers)))
+        max_w = recommended_render_workers(workers, studio="cutstudio")
         if pending_jobs:
             def run_job(job: tuple[int, dict, str | None]) -> tuple[int, Path]:
                 idx_i, item, key = job
@@ -578,15 +587,51 @@ def render_timeline(
                     )
                     audio_tracks.append((wav_out, a_tl_start, seg.audio_gain_db, 0.02, 0.02, a_src_dur / seg.speed, None))
 
+        eff_mute_music = (
+            timeline.mute_music_track_on_export
+            if mute_music_on_export is None
+            else bool(mute_music_on_export)
+        )
+        eff_audio_offset_sec = (
+            timeline.audio_start_offset_ms
+            if audio_start_offset_ms is None
+            else max(0, int(audio_start_offset_ms))
+        ) / 1000.0
+        eff_silent_tail_sec = (
+            timeline.planned_silent_tail_sec
+            if silent_tail_ms is None
+            else max(0.0, float(silent_tail_ms) / 1000.0)
+        )
+        music_cutoff = max(0.0, total_dur - eff_silent_tail_sec) if eff_silent_tail_sec > 0.0 else None
+
         has_vo = bool(timeline.a1_voiceover)
         audio_cache_dir = project_root / ".audio_cache"
         extra_groups = [
             ("vo", timeline.a1_voiceover, 0.0),
             ("sfx", timeline.a2_sfx, 0.0),
-            ("music", timeline.a3_music, timeline.auto_duck_music_db if has_vo and not any(m.volume_keyframes for m in timeline.a3_music) else 0.0),
+            (
+                "music",
+                [] if eff_mute_music else timeline.a3_music,
+                timeline.auto_duck_music_db if has_vo and not any(m.volume_keyframes for m in timeline.a3_music) else 0.0,
+            ),
         ]
         for prefix, clips_group, duck_db in extra_groups:
             for i, aclip in enumerate(clips_group):
+                eff_in = aclip.in_sec + (eff_audio_offset_sec if prefix == "music" else 0.0)
+                a_dur_sec = (
+                    max(0.05, aclip.out_sec - aclip.in_sec)
+                    if aclip.out_sec is not None
+                    else max(0.1, total_dur - aclip.timeline_start_sec)
+                )
+                eff_fade_out = aclip.fade_out_sec
+                if prefix == "music" and music_cutoff is not None:
+                    if aclip.timeline_start_sec >= music_cutoff - 0.02:
+                        continue
+                    a_dur_sec = min(a_dur_sec, max(0.0, music_cutoff - aclip.timeline_start_sec))
+                    if a_dur_sec <= 0.05:
+                        continue
+                    eff_fade_out = max(aclip.fade_out_sec, min(0.25, a_dur_sec * 0.25))
+
                 if aclip.source_path.startswith("preset:"):
                     preset_name = aclip.source_path.split(":", 1)[1]
                     src_p = synth_sfx_wav(preset_name, audio_cache_dir / f"sfx_{preset_name}.wav")
@@ -595,23 +640,18 @@ def render_timeline(
                     if not src_p.exists():
                         raise FileNotFoundError(f"Lydfil ikke fundet for '{aclip.id}': {src_p}")
                 wav_out = tmp / f"{prefix}_{i:03d}.wav"
-                cmd = [get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{aclip.in_sec:.4f}"]
-                if aclip.out_sec is not None:
-                    cmd += ["-t", f"{max(0.05, aclip.out_sec - aclip.in_sec):.4f}"]
+                cmd = [get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{eff_in:.4f}"]
+                if aclip.out_sec is not None or (prefix == "music" and music_cutoff is not None):
+                    cmd += ["-t", f"{max(0.05, a_dur_sec):.4f}"]
                 cmd += ["-i", str(src_p), "-vn", "-ac", "2", "-ar", "48000", str(wav_out)]
                 subprocess.run(cmd, check=True)
-                a_dur_sec = (
-                    max(0.05, aclip.out_sec - aclip.in_sec)
-                    if aclip.out_sec is not None
-                    else max(0.1, total_dur - aclip.timeline_start_sec)
-                )
                 audio_tracks.append(
                     (
                         wav_out,
                         aclip.timeline_start_sec,
                         aclip.gain_db + duck_db,
                         aclip.fade_in_sec,
-                        aclip.fade_out_sec,
+                        eff_fade_out,
                         a_dur_sec,
                         build_volume_keyframes_filter(aclip.volume_keyframes),
                     )
@@ -680,12 +720,20 @@ def render_timeline(
             filter_parts.append("[0:v]copy[v_out]")
             v_cur = "[v_out]"
 
-        cmd += [
-            "-filter_complex", ";".join(filter_parts),
-            "-map", v_cur, "-map", "[a_out]", "-t", f"{total_dur:.4f}",
-            "-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(out_mp4),
-        ]
+        if strip_audio:
+            cmd += [
+                "-filter_complex", ";".join(filter_parts),
+                "-map", v_cur, "-an", "-t", f"{total_dur:.4f}",
+                "-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart", str(out_mp4),
+            ]
+        else:
+            cmd += [
+                "-filter_complex", ";".join(filter_parts),
+                "-map", v_cur, "-map", "[a_out]", "-t", f"{total_dur:.4f}",
+                "-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(out_mp4),
+            ]
         subprocess.run(cmd, check=True)
 
     return RenderResult(

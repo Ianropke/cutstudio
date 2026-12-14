@@ -166,6 +166,17 @@ def export_fcpxml(
 
     for seg in timeline.v1_segments:
         register_clip_entry(clips_map[seg.clip_id])
+        if seg.video_override:
+            ov_p = resolve_project_path(project_root, seg.video_override)
+            if ov_p.exists():
+                register_asset(
+                    f"override::{seg.id}",
+                    ov_p,
+                    max(seg.timeline_duration_sec, 1.0),
+                    has_video=True,
+                    has_audio=False,
+                    is_image=False,
+                )
         for panel in seg.companion_panels:
             register_clip_entry(clips_map[panel.clip_id])
 
@@ -198,12 +209,15 @@ def export_fcpxml(
     for item in layout:
         seg = item["segment"]
         clip = clips_map[seg.clip_id]
-        rid = asset_ids[seg.clip_id]
-        is_img = clip.media_type == "image"
+        ov_key = f"override::{seg.id}"
+        using_override = bool(seg.video_override and ov_key in asset_ids)
+        rid = asset_ids[ov_key] if using_override else asset_ids[seg.clip_id]
+        is_img = False if using_override else (clip.media_type == "image")
         tl_dur = item["timeline_duration"]
+        v_src_start = max(0.0, seg.in_sec - seg.video_override_offset_sec) if using_override else seg.in_sec
 
-        has_jl_offset = (not is_img) and seg.use_source_audio and clip.has_audio and (
-            abs(seg.audio_in_offset) > 0.01 or abs(seg.audio_out_offset) > 0.01
+        has_jl_offset = (clip.media_type != "image") and seg.use_source_audio and clip.has_audio and (
+            using_override or abs(seg.audio_in_offset) > 0.01 or abs(seg.audio_out_offset) > 0.01
         )
 
         if is_img:
@@ -221,10 +235,10 @@ def export_fcpxml(
                 "ref": rid,
                 "name": f"{seg.id} · {seg.clip_id}",
                 "offset": to_fcpx_time(item["timeline_start"], timeline.fps),
-                "start": to_fcpx_time(seg.in_sec, timeline.fps),
+                "start": to_fcpx_time(v_src_start, timeline.fps),
                 "duration": to_fcpx_time(tl_dur, timeline.fps),
             }
-            if seg.use_source_audio and clip.has_audio and not has_jl_offset:
+            if seg.use_source_audio and clip.has_audio and not has_jl_offset and not using_override:
                 clip_attrs["audioRole"] = "dialogue"
             ac = ET.SubElement(spine, "asset-clip", **clip_attrs)
 
@@ -268,25 +282,26 @@ def export_fcpxml(
             rot_map = {90: "90", 180: "180", 270: "-90"}
             ET.SubElement(ac, "adjust-transform", position="0 0", rotation=rot_map.get(seg.rotate_deg, "0"))
 
-        if (not is_img) and abs(seg.speed - 1.0) > 0.005:
+        if (not is_img) and abs(seg.speed - 1.0) > 0.005 and not (using_override and seg.video_override_is_timeline_speed):
             tm = ET.SubElement(ac, "timeMap")
-            ET.SubElement(tm, "timept", time="0s", value=to_fcpx_time(seg.in_sec, timeline.fps), interp="linear")
-            ET.SubElement(tm, "timept", time=to_fcpx_time(tl_dur, timeline.fps), value=to_fcpx_time(seg.out_sec, timeline.fps), interp="linear")
+            ET.SubElement(tm, "timept", time="0s", value=to_fcpx_time(v_src_start, timeline.fps), interp="linear")
+            ET.SubElement(tm, "timept", time=to_fcpx_time(tl_dur, timeline.fps), value=to_fcpx_time(v_src_start + tl_dur * seg.speed if not using_override else seg.out_sec, timeline.fps), interp="linear")
 
         if not is_img:
-            if not seg.use_source_audio or has_jl_offset:
+            if not seg.use_source_audio or has_jl_offset or using_override:
                 ET.SubElement(ac, "adjust-volume", amount="-96dB")
             elif abs(seg.audio_gain_db) > 0.05:
                 ET.SubElement(ac, "adjust-volume", amount=f"{seg.audio_gain_db:.1f}dB")
 
         if has_jl_offset:
+            src_rid = asset_ids[seg.clip_id]
             a_src_in = max(0.0, seg.in_sec + seg.audio_in_offset)
             a_src_out = min(clip.duration_sec, seg.out_sec + seg.audio_out_offset)
             a_dur = max(0.04, (a_src_out - a_src_in) / seg.speed)
             rel_offset = a_src_in - seg.in_sec
-            conn_offset = max(0.0, seg.in_sec + rel_offset)
+            conn_offset = max(0.0, v_src_start + rel_offset)
             conn = ET.SubElement(
-                ac, "asset-clip", ref=rid, lane="-1", name=f"{seg.id}_JL_audio",
+                ac, "asset-clip", ref=src_rid, lane="-1", name=f"{seg.id}_JL_audio",
                 offset=to_fcpx_time(conn_offset, timeline.fps), start=to_fcpx_time(a_src_in, timeline.fps),
                 duration=to_fcpx_time(a_dur, timeline.fps), audioRole="effects",
             )
@@ -394,9 +409,13 @@ def export_otio(
     for item in layout:
         seg = item["segment"]
         clip = clips_map[seg.clip_id]
-        src_p = resolve_project_path(project_root, clip.source_path)
+        ov_p = resolve_project_path(project_root, seg.video_override) if seg.video_override else None
+        using_override = bool(ov_p is not None and ov_p.exists())
+        src_p = ov_p if using_override else resolve_project_path(project_root, clip.source_path)
+        src_in = max(0.0, seg.in_sec - seg.video_override_offset_sec) if using_override else seg.in_sec
+        src_dur = item["timeline_duration"] if (using_override and seg.video_override_is_timeline_speed) else (seg.out_sec - seg.in_sec)
         effects = []
-        if abs(seg.speed - 1.0) > 0.005:
+        if abs(seg.speed - 1.0) > 0.005 and not (using_override and seg.video_override_is_timeline_speed):
             effects.append({
                 "OTIO_SCHEMA": "LinearTimeWarp.1",
                 "name": f"Speed_{seg.speed:.2f}x",
@@ -405,11 +424,11 @@ def export_otio(
         v1_children.append({
             "OTIO_SCHEMA": "Clip.2",
             "name": f"{seg.id} · {seg.scene}",
-            "source_range": _otio_range(seg.in_sec, seg.out_sec - seg.in_sec, fps),
+            "source_range": _otio_range(src_in, src_dur, fps),
             "media_reference": {
                 "OTIO_SCHEMA": "ExternalReference.1",
                 "target_url": src_p.resolve().as_uri(),
-                "available_range": _otio_range(0.0, clip.duration_sec, fps),
+                "available_range": _otio_range(0.0, max(clip.duration_sec, src_in + src_dur), fps),
             },
             "effects": effects,
             "metadata": {
@@ -420,6 +439,8 @@ def export_otio(
                     "audio_gain_db": seg.audio_gain_db,
                     "audio_in_offset": seg.audio_in_offset,
                     "audio_out_offset": seg.audio_out_offset,
+                    "video_override": seg.video_override,
+                    "bridge_span_id": seg.bridge_span_id,
                     "note": seg.note,
                 }
             },

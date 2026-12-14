@@ -11,6 +11,7 @@ from cutstudio.schema import (
     VideoSegment,
     quantize_to_fps,
 )
+from cutstudio.studio_fabric import validate_fps
 
 EDIT_PRESETS: dict[str, dict] = {
     "wes_anderson_postcard": {
@@ -81,10 +82,11 @@ def assemble_timelines(
     look_lut: str | None = None,
     film_grain: float = 0.0,
     music_clip: AudioClip | None = None,
+    fps: float | None = None,
 ) -> Timeline:
     """Generisk samler der kæder flere del-tidslinjer sammen med eksakt SFX/V2/A1/A3 offset."""
     cfg = project_store.get_config(project_id)
-    fps = cfg.default_fps or 25.0
+    fps = float(validate_fps(fps if fps is not None else cfg.default_fps, default=25))
     width, height = (1920, 1080) if aspect_ratio == "16:9" else (1080, 1920)
     all_v1: list[VideoSegment] = []
     all_v2 = []
