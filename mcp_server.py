@@ -60,6 +60,7 @@ from cutstudio.schema import (
     Timeline,
     TitleCard,
     VideoSegment,
+    aspect_dimensions,
     quantize_to_fps,
 )
 from cutstudio.search import search_clips
@@ -225,7 +226,7 @@ def tool_create_timeline(args: dict) -> dict:
     tid = slugify(args["timelineId"])
     cfg = store.get_config(pid)
     aspect = args.get("aspect", cfg.default_aspect)
-    w, h = (1920, 1080) if aspect == "16:9" else (1080, 1920)
+    w, h = aspect_dimensions(aspect)
     tl = Timeline(
         name=args.get("name") or tid,
         version=args.get("version", "v01"),
@@ -935,7 +936,7 @@ TOOLS = [
     ("create_project", "Opret nyt projekt eller registrér ekstern projektmappe (f.eks. bryllupsvideo).", {
         "type": "object", "required": ["name"], "properties": {
             "name": {"type": "string"}, "projectId": {"type": "string"}, "externalPath": {"type": "string"},
-            "description": {"type": "string"}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)}, "aspect": {"type": "string", "enum": ["16:9", "9:16"]}, "readOnlyEdits": {"type": "boolean"},
+            "description": {"type": "string"}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)}, "aspect": {"type": "string", "enum": ["16:9", "9:16", "4:5"]}, "readOnlyEdits": {"type": "boolean"},
         }}, tool_create_project),
     ("get_project_state", "Hent projektkonfiguration, antal råklip og alle tidslinjer.", {
         "type": "object", "required": ["projectId"], "properties": {"projectId": {"type": "string"}}}, tool_get_project_state),
@@ -957,7 +958,7 @@ TOOLS = [
     ("create_timeline", "Opret ny tom tidslinje (16:9 eller 9:16).", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "name": {"type": "string"},
-            "version": {"type": "string"}, "aspect": {"type": "string", "enum": ["16:9", "9:16"]}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)}, "description": {"type": "string"},
+            "version": {"type": "string"}, "aspect": {"type": "string", "enum": ["16:9", "9:16", "4:5"]}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)}, "description": {"type": "string"},
             "audioStartOffsetMs": {"type": "integer"}, "muteMusicOnExport": {"type": "boolean"}, "silentTailMs": {"type": "integer"},
         }}, tool_create_timeline),
     ("upsert_segment", "Indsæt eller opdatér et V1 VideoSegment med Pydantic-validering og automatisk snapshot.", {
@@ -995,13 +996,13 @@ TOOLS = [
     ("assemble_timelines", "Saml flere godkendte scenetidslinjer til én samlet master-tidslinje med SFX- & titel-offset.", {
         "type": "object", "required": ["projectId", "outTimelineId", "scenes"], "properties": {
             "projectId": {"type": "string"}, "outTimelineId": {"type": "string"}, "scenes": {"type": "array"},
-            "name": {"type": "string"}, "version": {"type": "string"}, "aspect": {"type": "string", "enum": ["16:9", "9:16"]},
+            "name": {"type": "string"}, "version": {"type": "string"}, "aspect": {"type": "string", "enum": ["16:9", "9:16", "4:5"]},
             "description": {"type": "string"}, "lookLut": {"type": "string"}, "filmGrain": {"type": "number"}, "musicClip": {"type": "object"}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)},
         }}, tool_assemble_timelines),
     ("clone_aspect_variant", "Konvertér en tidslinje mellem 16:9 og 9:16 med automatisk layout-tilpasning.", {
         "type": "object", "required": ["projectId", "sourceTimelineId", "outTimelineId", "targetAspect"], "properties": {
             "projectId": {"type": "string"}, "sourceTimelineId": {"type": "string"}, "outTimelineId": {"type": "string"},
-            "targetAspect": {"type": "string", "enum": ["16:9", "9:16"]}, "version": {"type": "string"},
+            "targetAspect": {"type": "string", "enum": ["16:9", "9:16", "4:5"]}, "version": {"type": "string"},
         }}, tool_clone_aspect_variant),
     ("analyze_music_track", "Mål indledende stilhed, BPM, beat-grid, bars, stærke accenter og 2s RMS-kurve i lydfil.", {
         "type": "object", "required": ["projectId", "audioPath"], "properties": {
@@ -1097,7 +1098,7 @@ TOOLS = [
             "action": {"type": "string", "enum": ["create", "get", "list", "upsert_beat", "compile_timeline", "run_pipeline", "pipeline_status"]},
             "projectId": {"type": "string"}, "planId": {"type": "string"}, "timelineId": {"type": "string"},
             "title": {"type": "string"}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)},
-            "aspect": {"type": "string", "enum": ["16:9", "9:16"]}, "plan": {"type": "object"},
+            "aspect": {"type": "string", "enum": ["16:9", "9:16", "4:5"]}, "plan": {"type": "object"},
             "actId": {"type": "string"}, "actTitle": {"type": "string"}, "beat": {"type": "object"},
             "preserveBridges": {"type": "boolean"}, "autoDuck": {"type": "boolean"}, "microFadeSec": {"type": "number"},
             "libraryRoot": {"type": "string"}, "resume": {"type": "boolean"}, "maxQaRetries": {"type": "integer"},

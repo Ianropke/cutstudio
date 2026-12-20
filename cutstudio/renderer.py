@@ -716,23 +716,24 @@ def render_timeline(
                     f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:normalize=0,alimiter=limit=0.95[a_out]"
                 )
 
-        if v_cur == "[0:v]":
-            filter_parts.append("[0:v]copy[v_out]")
-            v_cur = "[v_out]"
+        filter_parts.append(f"{v_cur}setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[v_out]")
+        v_cur = "[v_out]"
 
         if strip_audio:
             cmd += [
                 "-filter_complex", ";".join(filter_parts),
                 "-map", v_cur, "-an", "-t", f"{total_dur:.4f}",
-                "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M", "-pix_fmt", "yuv420p",
-                "-movflags", "+faststart", str(out_mp4),
+                "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M",
+                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_mp4),
             ]
         else:
             cmd += [
                 "-filter_complex", ";".join(filter_parts),
                 "-map", v_cur, "-map", "[a_out]", "-t", f"{total_dur:.4f}",
-                "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(out_mp4),
+                "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M",
+                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(out_mp4),
             ]
         subprocess.run(cmd, check=True)
 

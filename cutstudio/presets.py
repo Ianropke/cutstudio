@@ -9,6 +9,7 @@ from cutstudio.schema import (
     AudioClip,
     Timeline,
     VideoSegment,
+    aspect_dimensions,
     quantize_to_fps,
 )
 from cutstudio.studio_fabric import validate_fps
@@ -78,7 +79,7 @@ def assemble_timelines(
     name: str,
     version: str,
     description: str,
-    aspect_ratio: Literal["16:9", "9:16"] = "16:9",
+    aspect_ratio: Literal["16:9", "9:16", "4:5"] = "16:9",
     look_lut: str | None = None,
     film_grain: float = 0.0,
     music_clip: AudioClip | None = None,
@@ -87,7 +88,7 @@ def assemble_timelines(
     """Generisk samler der kæder flere del-tidslinjer sammen med eksakt SFX/V2/A1/A3 offset."""
     cfg = project_store.get_config(project_id)
     fps = float(validate_fps(fps if fps is not None else cfg.default_fps, default=25))
-    width, height = (1920, 1080) if aspect_ratio == "16:9" else (1080, 1920)
+    width, height = aspect_dimensions(aspect_ratio)
     all_v1: list[VideoSegment] = []
     all_v2 = []
     all_a1: list[AudioClip] = []
@@ -156,26 +157,33 @@ def assemble_timelines(
 
 def clone_aspect_variant(
     timeline: Timeline,
-    target_aspect: Literal["16:9", "9:16"],
+    target_aspect: Literal["16:9", "9:16", "4:5"],
     new_name: str | None = None,
     new_version: str | None = None,
 ) -> Timeline:
-    """Konvertér 16:9 <-> 9:16 med automatisk tilpasning af diptykon/triptykon & dimensioner."""
+    """Konvertér mellem 16:9, 9:16 og 4:5 med automatisk tilpasning af diptykon/triptykon & dimensioner."""
     data = timeline.model_dump()
     data["aspect_ratio"] = target_aspect
-    data["width"], data["height"] = (1080, 1920) if target_aspect == "9:16" else (1920, 1080)
+    data["width"], data["height"] = aspect_dimensions(target_aspect)
     if new_name:
         data["name"] = new_name
-    elif target_aspect == "9:16" and not data["name"].endswith("_9x16"):
-        data["name"] = f"{data['name']}_9x16"
-    elif target_aspect == "16:9" and data["name"].endswith("_9x16"):
-        data["name"] = data["name"][:-5]
+    else:
+        base_name = data["name"]
+        for sfx in ("_9x16", "_4x5"):
+            if base_name.endswith(sfx):
+                base_name = base_name[: -len(sfx)]
+        if target_aspect == "9:16":
+            data["name"] = f"{base_name}_9x16"
+        elif target_aspect == "4:5":
+            data["name"] = f"{base_name}_4x5"
+        else:
+            data["name"] = base_name
     if new_version:
         data["version"] = new_version
 
     for seg in data["v1_segments"]:
-        if target_aspect == "9:16" and seg.get("layout_mode") in ("diptych", "triptych"):
-            seg["layout_mode"] = "postcard"
+        if target_aspect in ("9:16", "4:5") and seg.get("layout_mode") in ("diptych", "triptych"):
+            seg["layout_mode"] = "postcard" if target_aspect == "9:16" else "fill"
             seg["companion_panels"] = []
 
     return Timeline.model_validate(data)

@@ -43,6 +43,7 @@ from cutstudio.presets import EDIT_PRESETS, apply_edit_preset
 from cutstudio.project_store import ProjectStore, atomic_write_text, safe_subpath, slugify
 from cutstudio.qa import validate_timeline_qa
 from cutstudio.renderer import render_timeline
+from cutstudio.schema import aspect_dimensions
 from cutstudio.schema import AudioClip, Timeline, TitleCard, VideoSegment, quantize_to_fps
 from cutstudio.search import search_clips
 
@@ -61,6 +62,8 @@ def _classify_timeline_group(stem: str, aspect: str) -> str:
     low = stem.lower()
     if "9x16" in low or aspect == "9:16":
         return "9:16 Mobil"
+    if "4x5" in low or aspect == "4:5":
+        return "4:5 Feed"
     if "trailer" in low or "master" in low:
         return "Master"
     return "Scener"
@@ -602,7 +605,7 @@ def make_handler(store: ProjectStore):
                         name = slugify(body.get("name") or "ny_tidslinje")
                         new_id = slugify(body.get("timeline_id") or f"{name}_{new_ver}")
                         aspect = body.get("aspect", cfg.default_aspect)
-                        w, h = (1920, 1080) if aspect == "16:9" else (1080, 1920)
+                        w, h = aspect_dimensions(aspect)
                         new_tl = Timeline(
                             name=name, version=new_ver, description=body.get("description", ""),
                             fps=cfg.default_fps, aspect_ratio=aspect, width=w, height=h, look_lut=cfg.default_lut,

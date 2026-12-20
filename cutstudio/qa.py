@@ -130,6 +130,16 @@ def validate_timeline_qa(
                     time_sec=card.start_sec,
                 )
             )
+        elif timeline.aspect_ratio == "4:5" and card.transparent_overlay:
+            issues.append(
+                QAIssue(
+                    severity="warning",
+                    code="linkedin_4x5_safe_zone",
+                    message=f"Overlay-titelkort '{card.id}' i 4:5 nederste tredjedel kan kollidere med LinkedIn mobil-UI; placer tekster i y: 140..340.",
+                    target_id=card.id,
+                    time_sec=card.start_sec,
+                )
+            )
 
     # 3. Lydspor: manglende filer, clipping, auto-ducking og indledende musikstilhed
     for aclip in [*timeline.a1_voiceover, *timeline.a2_sfx, *timeline.a3_music]:

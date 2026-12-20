@@ -17,6 +17,7 @@ from cutstudio.schema import (
     Timeline,
     TitleCard,
     VideoSegment,
+    aspect_dimensions,
     quantize_to_fps,
 )
 from cutstudio.studio_fabric import validate_fps
@@ -85,7 +86,7 @@ class NarrativePlan(BaseModel):
     title: str
     description: str = ""
     fps: float = Field(default=25.0, gt=0.0)
-    aspect_ratio: Literal["16:9", "9:16"] = "16:9"
+    aspect_ratio: Literal["16:9", "9:16", "4:5"] = "16:9"
     music_source_path: str | None = None
     music_in_sec: float = Field(default=0.0, ge=0.0)
     music_gain_db: float = -8.0
@@ -411,7 +412,7 @@ def compile_narrative_timeline(
             )
         )
 
-    w, h = (1080, 1920) if plan.aspect_ratio == "9:16" else (1920, 1080)
+    w, h = aspect_dimensions(plan.aspect_ratio)
     new_tl = Timeline(
         name=plan.title,
         version=tid,

@@ -99,7 +99,8 @@ def test_http_studio_api_lifecycle(tmp_path: Path) -> None:
 
         # v1.1 & v1.2 endpoints: /api/system, /api/fingerprint, clone, music, waveform, title, preset, anchor, thumb, ingest
         _, sys_info = _req(f"{base}/api/system")
-        assert sys_info["version"] == "2.1.0"
+        from cutstudio import __version__
+        assert sys_info["version"] == __version__
 
         _, fp1 = _req(f"{base}/api/fingerprint?project=http_film")
         _, cloned = _req(

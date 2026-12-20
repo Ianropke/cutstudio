@@ -225,12 +225,24 @@ class Marker(BaseModel):
     color: str = "#6E5075"
 
 
+ASPECT_DIMENSIONS: dict[str, tuple[int, int]] = {
+    "16:9": (1920, 1080),
+    "9:16": (1080, 1920),
+    "4:5": (1080, 1350),
+}
+
+
+def aspect_dimensions(aspect: str) -> tuple[int, int]:
+    """Returnér standard (width, height) for et billedformat."""
+    return ASPECT_DIMENSIONS.get(aspect, (1920, 1080))
+
+
 class Timeline(BaseModel):
     name: str
     version: str = "v01"
     description: str = ""
     fps: float = Field(default=25.0, gt=0.0)
-    aspect_ratio: Literal["16:9", "9:16"] = "16:9"
+    aspect_ratio: Literal["16:9", "9:16", "4:5"] = "16:9"
     width: int = Field(default=1920, gt=0)
     height: int = Field(default=1080, gt=0)
     v1_segments: list[VideoSegment] = Field(default_factory=list)
@@ -255,10 +267,15 @@ class Timeline(BaseModel):
 
     @model_validator(mode="after")
     def sync_dimensions(self) -> "Timeline":
-        if self.aspect_ratio == "9:16" and self.width > self.height:
-            self.width, self.height = 1080, 1920
-        elif self.aspect_ratio == "16:9" and self.height > self.width:
-            self.width, self.height = 1920, 1080
+        target = ASPECT_DIMENSIONS.get(self.aspect_ratio)
+        if target is not None:
+            other_defaults = {v for k, v in ASPECT_DIMENSIONS.items() if k != self.aspect_ratio}
+            wrong_orient = (
+                (self.aspect_ratio == "16:9" and self.height > self.width)
+                or (self.aspect_ratio in ("9:16", "4:5") and self.width > self.height)
+            )
+            if (self.width, self.height) in other_defaults or wrong_orient:
+                self.width, self.height = target
         return self
 
     def computed_v1_layout(self) -> list[dict]:
@@ -302,12 +319,12 @@ class ProjectConfig(BaseModel):
     name: str
     description: str = ""
     default_fps: float = Field(default=25.0, gt=0.0)
-    default_aspect: Literal["16:9", "9:16"] = "16:9"
+    default_aspect: Literal["16:9", "9:16", "4:5"] = "16:9"
     default_lut: str | None = None
     brand_colors: dict[str, str] = Field(
         default_factory=lambda: {"bg": "#F4EFE6", "accent": "#6E5075", "ink": "#1F2421"}
     )
-    safe_zone_preset: Literal["instagram_9x16", "cinema_16x9", "none"] = "instagram_9x16"
+    safe_zone_preset: Literal["instagram_9x16", "linkedin_4x5", "cinema_16x9", "none"] = "instagram_9x16"
     read_only_edits: bool = False
     library_refs: list[str] = Field(default_factory=list)
 
