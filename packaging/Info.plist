@@ -4,8 +4,8 @@
 <key>CFBundleName</key><string>CutStudio</string>
 <key>CFBundleDisplayName</key><string>CutStudio</string>
 <key>CFBundleIdentifier</key><string>dk.cutstudio.app</string>
-<key>CFBundleVersion</key><string>2.0.0</string>
-<key>CFBundleShortVersionString</key><string>2.0.0</string>
+<key>CFBundleVersion</key><string>2.1.0</string>
+<key>CFBundleShortVersionString</key><string>2.1.0</string>
 <key>CFBundleExecutable</key><string>CutStudio</string>
 <key>CFBundleIconFile</key><string>CutStudio</string>
 <key>CFBundlePackageType</key><string>APPL</string>

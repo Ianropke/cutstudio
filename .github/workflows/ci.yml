@@ -1,0 +1,32 @@
+name: CutStudio CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test-suite:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies & FFmpeg
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pillow "pydantic>=2.9" pytest
+          brew install ffmpeg || true
+
+      - name: Shell syntax
+        run: |
+          bash -n packaging/build.sh
+          bash -n scripts/sync_live.sh
+
+      - name: Run CutStudio test suites (cross-repo parity skips when sibling repo is absent)
+        run: pytest -v

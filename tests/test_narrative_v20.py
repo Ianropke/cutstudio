@@ -465,7 +465,7 @@ def test_mcp_stdio_v20_narrative_and_packaging_hygiene(tmp_path: Path) -> None:
     assert proc.returncode == 0, f"MCP stderr: {proc.stderr}"
     resps = {r["id"]: r for r in (json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip())}
 
-    assert resps[1]["result"]["serverInfo"]["version"] == "2.0.0"
+    assert resps[1]["result"]["serverInfo"]["version"] == "2.1.0"
     tools = {t["name"] for t in resps[2]["result"]["tools"]}
     assert len(tools) == 36
     assert {"narrative_plan", "dialogue_edit", "narrative_qa", "bridge_span"} <= tools

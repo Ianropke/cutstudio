@@ -361,7 +361,7 @@ def build_freeze_sketch_clip(
             [
                 get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
                 "-loop", "1", "-framerate", f"{fps:.3f}", "-t", f"{hold_sec:.4f}", "-i", str(sketch_png),
-                "-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p", str(out_mp4),
+                "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M", "-pix_fmt", "yuv420p", str(out_mp4),
             ],
             check=True,
         )

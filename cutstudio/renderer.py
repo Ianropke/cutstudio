@@ -238,7 +238,7 @@ def stabilize_segment_video(
         [
             ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
             "-ss", f"{in_sec:.4f}", "-t", f"{src_dur:.4f}", "-i", str(media_path),
-            "-an", "-c:v", "h264_videotoolbox", "-b:v", "14M", "-pix_fmt", "yuv420p",
+            "-an", "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "14M", "-pix_fmt", "yuv420p",
             str(raw_trim),
         ],
         check=True,
@@ -260,7 +260,7 @@ def stabilize_segment_video(
                 f"vidstabtransform=input={trf_file.as_posix()}:smoothing={smoothing}"
                 ":optzoom=1:zoomspeed=0.05:interpol=bicubic,unsharp=5:5:0.35:3:3:0.0,format=yuv420p"
             ),
-            "-c:v", "h264_videotoolbox", "-b:v", "14M", "-pix_fmt", "yuv420p",
+            "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "14M", "-pix_fmt", "yuv420p",
             str(stab_trim),
         ],
         check=True,
@@ -342,7 +342,7 @@ def render_multipanel_segment(
     cmd += [
         "-filter_complex", ";".join(filter_parts),
         "-map", "[vout]", "-an", "-t", f"{tl_dur:.4f}",
-        "-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p", str(seg_out),
+        "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M", "-pix_fmt", "yuv420p", str(seg_out),
     ]
     subprocess.run(cmd, check=True)
 
@@ -387,7 +387,7 @@ def _render_single_v1_segment(
             get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
             "-loop", "1", "-framerate", f"{timeline.fps:.3f}", "-t", f"{tl_dur:.4f}", "-i", str(media_path),
             "-an", "-vf", vf, "-t", f"{tl_dur:.4f}",
-            "-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p", str(seg_out),
+            "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M", "-pix_fmt", "yuv420p", str(seg_out),
         ]
     else:
         eff_in_sec = seg.in_sec
@@ -421,7 +421,7 @@ def _render_single_v1_segment(
         cmd = [
             get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
             *in_args, "-an", "-vf", vf, "-t", f"{tl_dur:.4f}",
-            "-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p", str(seg_out),
+            "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M", "-pix_fmt", "yuv420p", str(seg_out),
         ]
     subprocess.run(cmd, check=True)
 
@@ -480,7 +480,7 @@ def merge_v1_segments(
     cmd += [
         "-filter_complex", ";".join(filter_parts),
         "-map", "[v1out]", "-an",
-        "-c:v", "h264_videotoolbox", "-b:v", "10M", "-pix_fmt", "yuv420p", str(out_mp4),
+        "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "10M", "-pix_fmt", "yuv420p", str(out_mp4),
     ]
     subprocess.run(cmd, check=True)
     return out_mp4
@@ -724,14 +724,14 @@ def render_timeline(
             cmd += [
                 "-filter_complex", ";".join(filter_parts),
                 "-map", v_cur, "-an", "-t", f"{total_dur:.4f}",
-                "-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p",
+                "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M", "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart", str(out_mp4),
             ]
         else:
             cmd += [
                 "-filter_complex", ";".join(filter_parts),
                 "-map", v_cur, "-map", "[a_out]", "-t", f"{total_dur:.4f}",
-                "-c:v", "h264_videotoolbox", "-b:v", "8M", "-pix_fmt", "yuv420p",
+                "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(out_mp4),
             ]
         subprocess.run(cmd, check=True)

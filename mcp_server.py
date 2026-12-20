@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CutStudio MCP Server v2.0 — lokal agent-first narrativ videoredigeringsmotor (JSON-RPC 2.0 over stdio).
+"""CutStudio MCP Server v2.1 — lokal agent-first narrativ videoredigeringsmotor (JSON-RPC 2.0 over stdio).
 
 Nul eksterne MCP-afhængigheder: ren Python stdlib + CutStudios lokale Pillow/NumPy/FFmpeg-motor.
 Returnerer strukturerede diffs og inline PNG-kontaktark/striber så AI-agenter aldrig klipper i blinde.
@@ -48,6 +48,8 @@ from cutstudio.narrative import (
     upsert_narrative_beat,
 )
 from cutstudio.narrative_qa import auto_fix_narrative_qa, validate_narrative_qa
+from cutstudio.pipeline import pipeline_status, run_pipeline
+from cutstudio.visual_critic import critique_timeline
 from cutstudio.presets import EDIT_PRESETS, apply_edit_preset, assemble_timelines, clone_aspect_variant
 from cutstudio.project_store import ProjectStore, safe_subpath, slugify
 from cutstudio.qa import validate_timeline_qa
@@ -825,6 +827,21 @@ def tool_narrative_plan(args: dict) -> dict:
             auto_duck=bool(args.get("autoDuck", True)),
             micro_fade_sec=float(args.get("microFadeSec", 0.025)),
         ))
+    if action == "run_pipeline":
+        return _text_res(run_pipeline(
+            store,
+            pid,
+            args["planId"],
+            args["timelineId"],
+            library_root=args.get("libraryRoot"),
+            resume=bool(args.get("resume", True)),
+            max_qa_retries=int(args.get("maxQaRetries", 2)),
+            run_critic=bool(args.get("runCritic", False)),
+            critic_backend=str(args.get("criticBackend") or "auto"),
+            workers=int(args.get("workers", 2)),
+        ))
+    if action == "pipeline_status":
+        return _text_res(pipeline_status(store, pid, args["planId"], args["timelineId"]))
     raise ValueError(f"Ukendt narrative_plan action: '{action}'")
 
 
@@ -897,6 +914,17 @@ def tool_narrative_qa(args: dict) -> dict:
             max_retries=int(args.get("maxRetries", 2)),
             dead_air_threshold_sec=float(args.get("deadAirThresholdSec", 1.5)),
             max_uncovered_dialogue_sec=float(args.get("maxUncoveredDialogueSec", 8.0)),
+        ))
+    if action == "visual_critic":
+        return _text_res(critique_timeline(
+            store,
+            pid,
+            tid,
+            mp4_path=args.get("mp4Path"),
+            sample_count=int(args.get("sampleCount", 8)),
+            backend=str(args.get("backend") or "auto"),
+            model=str(args.get("model") or "llama3.2-vision"),
+            min_score=float(args.get("minScore", 6.0)),
         ))
     raise ValueError(f"Ukendt narrative_qa action: '{action}'")
 
@@ -1064,14 +1092,17 @@ TOOLS = [
             "allowFpsConvert": {"type": "boolean"}, "allowPartial": {"type": "boolean"},
             "status": {"type": "string"}, "libraryRoot": {"type": "string"},
         }}, tool_bridge_span),
-    ("narrative_plan", "CutStudio v2.0 narrativ planlægning (akter, beats, pacing, B-roll & bridge inserts) m. idempotent tidslinje-kompilering.", {
+    ("narrative_plan", "CutStudio v2.1 narrativ planlægning (akter, beats, pacing, B-roll & bridge inserts) m. idempotent tidslinje-kompilering & genoptagelig pipeline.", {
         "type": "object", "required": ["action", "projectId"], "properties": {
-            "action": {"type": "string", "enum": ["create", "get", "list", "upsert_beat", "compile_timeline"]},
+            "action": {"type": "string", "enum": ["create", "get", "list", "upsert_beat", "compile_timeline", "run_pipeline", "pipeline_status"]},
             "projectId": {"type": "string"}, "planId": {"type": "string"}, "timelineId": {"type": "string"},
             "title": {"type": "string"}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)},
             "aspect": {"type": "string", "enum": ["16:9", "9:16"]}, "plan": {"type": "object"},
             "actId": {"type": "string"}, "actTitle": {"type": "string"}, "beat": {"type": "object"},
             "preserveBridges": {"type": "boolean"}, "autoDuck": {"type": "boolean"}, "microFadeSec": {"type": "number"},
+            "libraryRoot": {"type": "string"}, "resume": {"type": "boolean"}, "maxQaRetries": {"type": "integer"},
+            "runCritic": {"type": "boolean"}, "criticBackend": {"type": "string", "enum": ["auto", "ollama", "heuristic"]},
+            "workers": {"type": "integer"},
         }}, tool_narrative_plan),
     ("dialogue_edit", "Transskriptionsdrevet dialogklipning (search_soundbites, assemble_dialogue, cover_with_broll) med A1-udtræk og 0 dobbelt-lyd.", {
         "type": "object", "required": ["action", "projectId"], "properties": {
@@ -1085,11 +1116,14 @@ TOOLS = [
         }}, tool_dialogue_edit),
     ("narrative_qa", "Deterministisk narrativ & teknisk QA (uafsluttede BridgeSpans, dead air, flash frames, clipping, studio://-refs) & begrænset auto_fix.", {
         "type": "object", "required": ["action", "projectId", "timelineId"], "properties": {
-            "action": {"type": "string", "enum": ["validate", "auto_fix"]},
+            "action": {"type": "string", "enum": ["validate", "auto_fix", "visual_critic"]},
             "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "planId": {"type": "string"},
             "libraryRoot": {"type": "string"}, "maxRetries": {"type": "integer"},
             "deadAirThresholdSec": {"type": "number"}, "maxUncoveredDialogueSec": {"type": "number"},
             "strictFlashFrames": {"type": "boolean"},
+            "mp4Path": {"type": "string"}, "sampleCount": {"type": "integer"},
+            "backend": {"type": "string", "enum": ["auto", "ollama", "heuristic"]},
+            "model": {"type": "string"}, "minScore": {"type": "number"},
         }}, tool_narrative_qa),
 ]
 
