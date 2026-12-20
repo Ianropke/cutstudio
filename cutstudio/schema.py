@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from cutstudio.studio_fabric import validate_fps
@@ -149,8 +149,13 @@ class VideoSegment(BaseModel):
     rotate_deg: Literal[0, 90, 180, 270] = 0
     gamma: float = Field(default=1.0, ge=0.5, le=1.8)
     brightness: float = Field(default=0.0, ge=-0.3, le=0.3)
-    zoom_start: float = Field(default=1.0, ge=1.0, le=1.5)
-    zoom_end: float = Field(default=1.0, ge=1.0, le=1.5)
+    zoom_start: float = Field(default=1.0, ge=1.0, le=2.0)
+    zoom_end: float = Field(default=1.0, ge=1.0, le=2.0)
+    zoom_ease: Literal["linear", "ease_in", "ease_out", "ease_in_out", "punch_in", "punch_out"] = "ease_in_out"
+    zoom_anchor_x: float = Field(default=0.5, ge=0.0, le=1.0)
+    zoom_anchor_y: float = Field(default=0.5, ge=0.0, le=1.0)
+    speed_ramp: Literal["none", "ramp_in", "ramp_out", "pulse_dip", "burst_mid"] = "none"
+    speed_ramp_strength: float = Field(default=0.5, ge=0.0, le=0.85)
     stabilize: bool | None = None
     stabilize_smoothing: int = Field(default=16, ge=1, le=60)
     video_override: str | None = None
@@ -163,8 +168,11 @@ class VideoSegment(BaseModel):
     audio_gain_db: float = 0.0
     audio_in_offset: float = 0.0
     audio_out_offset: float = 0.0
-    transition_in: Literal["cut", "whip_left", "whip_right", "dip_cream", "dissolve"] = "cut"
-    transition_duration_sec: float = Field(default=0.24, ge=0.08, le=1.0)
+    transition_in: Literal[
+        "cut", "whip_left", "whip_right", "dip_cream", "dissolve",
+        "flash_white", "dip_black", "zoom_in", "smooth_left", "smooth_right", "hblur",
+    ] = "cut"
+    transition_duration_sec: float = Field(default=0.24, ge=0.06, le=1.5)
     transition_note: str | None = None
     note: str | None = None
 
@@ -193,6 +201,20 @@ class TitleCard(BaseModel):
     text_color: str = "#1F2421"
     accent_color: str = "#B5382A"
     transparent_overlay: bool = False
+
+
+class WebOverlay(BaseModel):
+    """V2 deterministisk HTML/SVG/Canvas motion overlay (post-grade, content-addressed cache)."""
+
+    id: str
+    start_sec: float = Field(ge=0.0)
+    duration_sec: float = Field(gt=0.0)
+    template: str
+    props: dict[str, Any] = Field(default_factory=dict)
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    role: str = "overlay"
+    safe_box: list[int] | None = None
+    require_non_empty: bool = True
 
 
 class VolumeKeyframe(BaseModel):
@@ -229,6 +251,7 @@ ASPECT_DIMENSIONS: dict[str, tuple[int, int]] = {
     "16:9": (1920, 1080),
     "9:16": (1080, 1920),
     "4:5": (1080, 1350),
+    "1:1": (1080, 1080),
 }
 
 
@@ -242,11 +265,12 @@ class Timeline(BaseModel):
     version: str = "v01"
     description: str = ""
     fps: float = Field(default=25.0, gt=0.0)
-    aspect_ratio: Literal["16:9", "9:16", "4:5"] = "16:9"
+    aspect_ratio: Literal["16:9", "9:16", "4:5", "1:1"] = "16:9"
     width: int = Field(default=1920, gt=0)
     height: int = Field(default=1080, gt=0)
     v1_segments: list[VideoSegment] = Field(default_factory=list)
     v2_titles: list[TitleCard] = Field(default_factory=list)
+    v2_overlays: list[WebOverlay] = Field(default_factory=list)
     a1_voiceover: list[AudioClip] = Field(default_factory=list)
     a2_sfx: list[AudioClip] = Field(default_factory=list)
     a3_music: list[AudioClip] = Field(default_factory=list)
@@ -309,7 +333,8 @@ class Timeline(BaseModel):
         layout = self.computed_v1_layout()
         v1_end = layout[-1]["timeline_end"] if layout else 0.0
         title_end = max((t.start_sec + t.duration_sec for t in self.v2_titles), default=0.0)
-        return max(v1_end, title_end)
+        ov_end = max((o.start_sec + o.duration_sec for o in self.v2_overlays), default=0.0)
+        return max(v1_end, title_end, ov_end)
 
 
 class ProjectConfig(BaseModel):
@@ -319,7 +344,7 @@ class ProjectConfig(BaseModel):
     name: str
     description: str = ""
     default_fps: float = Field(default=25.0, gt=0.0)
-    default_aspect: Literal["16:9", "9:16", "4:5"] = "16:9"
+    default_aspect: Literal["16:9", "9:16", "4:5", "1:1"] = "16:9"
     default_lut: str | None = None
     brand_colors: dict[str, str] = Field(
         default_factory=lambda: {"bg": "#F4EFE6", "accent": "#6E5075", "ink": "#1F2421"}
@@ -359,6 +384,7 @@ class TimelineDiff(BaseModel):
     removed_segments: list[str] = Field(default_factory=list)
     modified_segments: list[dict] = Field(default_factory=list)
     audio_changes: list[str] = Field(default_factory=list)
+    overlay_changes: list[str] = Field(default_factory=list)
 
 
 class RenderResult(BaseModel):
@@ -368,6 +394,10 @@ class RenderResult(BaseModel):
     cache_hits: int
     cache_misses: int
     elapsed_sec: float
+    silent_out_mp4: str | None = None
+    audio_streams_preview: int | None = None
+    audio_streams_silent: int | None = None
+    instagram_sync_guide: dict | None = None
 
 
 def validate_timeline_against_index(timeline: Timeline, index: ClipsIndex) -> list[str]:

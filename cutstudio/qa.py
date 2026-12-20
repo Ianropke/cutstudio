@@ -13,6 +13,7 @@ from cutstudio.schema import (
     Timeline,
     validate_timeline_against_index,
 )
+from cutstudio.web_overlay import probe_web_overlay_qa
 
 
 def validate_timeline_qa(
@@ -138,6 +139,34 @@ def validate_timeline_qa(
                     message=f"Overlay-titelkort '{card.id}' i 4:5 nederste tredjedel kan kollidere med LinkedIn mobil-UI; placer tekster i y: 140..340.",
                     target_id=card.id,
                     time_sec=card.start_sec,
+                )
+            )
+
+    # 2b. V2 deterministiske HTML/SVG web overlays: manglende template, JS-fejl, tom alpha & Safe Zones
+    for ov in timeline.v2_overlays:
+        ov_issues = probe_web_overlay_qa(
+            template_ref=ov.template,
+            width=timeline.width,
+            height=timeline.height,
+            fps=int(round(timeline.fps)),
+            duration_ms=ov.duration_sec * 1000.0,
+            props=ov.props,
+            cache_dir=project_root / ".overlay_cache",
+            aspect=timeline.aspect_ratio,
+            role=ov.role,
+            safe_box=ov.safe_box,
+            require_non_empty=ov.require_non_empty,
+            base_dirs=[project_root],
+            layer_id=ov.id,
+        )
+        for oi in ov_issues:
+            issues.append(
+                QAIssue(
+                    severity=oi["severity"],
+                    code=oi["code"],
+                    message=oi["message"],
+                    target_id=ov.id,
+                    time_sec=ov.start_sec,
                 )
             )
 

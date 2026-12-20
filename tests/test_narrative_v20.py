@@ -468,7 +468,7 @@ def test_mcp_stdio_v20_narrative_and_packaging_hygiene(tmp_path: Path) -> None:
     from cutstudio import __version__
     assert resps[1]["result"]["serverInfo"]["version"] == __version__
     tools = {t["name"] for t in resps[2]["result"]["tools"]}
-    assert len(tools) == 36
+    assert len(tools) == 39
     assert {"narrative_plan", "dialogue_edit", "narrative_qa", "bridge_span"} <= tools
 
     for rid in (3, 4, 5, 6, 7, 8, 9):

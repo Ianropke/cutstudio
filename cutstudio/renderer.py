@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import subprocess
 import tempfile
 import time
@@ -14,7 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 from cutstudio.audio_mix import synth_sfx_wav
 from cutstudio.cache import SegmentCache, compute_segment_cache_key
 from cutstudio.inspect import resolve_project_path
-from cutstudio.media_bin import get_ffmpeg_bin, has_filter
+from cutstudio.media_bin import get_ffmpeg_bin, get_ffprobe_bin, has_filter
 from cutstudio.schema import (
     ClipEntry,
     ClipsIndex,
@@ -27,13 +28,114 @@ from cutstudio.schema import (
     validate_timeline_against_index,
 )
 from cutstudio.studio_fabric import recommended_render_workers
+from cutstudio.web_overlay import render_web_overlay_sequence
 
 XFADE_TRANSITION_MAP = {
     "whip_left": "slideleft",
     "whip_right": "slideright",
     "dip_cream": "fadewhite",
     "dissolve": "fade",
+    "flash_white": "fadewhite",
+    "dip_black": "fadeblack",
+    "zoom_in": "zoomin",
+    "smooth_left": "smoothleft",
+    "smooth_right": "smoothright",
+    "hblur": "hblur",
 }
+
+
+def build_zoom_filter(seg: VideoSegment, tl_dur: float, width: int, height: int, fps: float) -> str:
+    """Eksponentiel zoompan-kurve s(t) = s0 * (s1 / s0) ** ease(t) for 1:1 skarp beat-synced zoom."""
+    if abs(seg.zoom_start - 1.0) <= 1e-3 and abs(seg.zoom_end - 1.0) <= 1e-3:
+        return ""
+    n_frames = max(2, int(round(max(0.05, tl_dur) * fps)))
+    denom = max(1, n_frames - 1)
+    u = f"min(1,on/{denom})"
+    ease = seg.zoom_ease
+    if ease == "linear":
+        ease_expr = u
+    elif ease == "ease_in":
+        ease_expr = f"pow({u},2)"
+    elif ease == "ease_out":
+        ease_expr = f"(1-pow(1-{u},2))"
+    elif ease in ("punch_in", "punch_out"):
+        ease_expr = f"(1-pow(1-{u},4))"
+    else:
+        ease_expr = f"if(lt({u},0.5),2*pow({u},2),1-2*pow(1-{u},2))"
+    ratio = seg.zoom_end / max(0.01, seg.zoom_start)
+    z_expr = f"{seg.zoom_start:.4f}*pow({ratio:.6f},{ease_expr})"
+    x_expr = f"(iw-iw/zoom)*{seg.zoom_anchor_x:.4f}"
+    y_expr = f"(ih-ih/zoom)*{seg.zoom_anchor_y:.4f}"
+    return f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d=1:s={width}x{height}:fps={fps:.3f},setsar=1"
+
+
+def build_speed_ramp_pts_expr(seg: VideoSegment, src_dur: float, tl_dur: float, eff_speed: float) -> str:
+    """Beregn deterministisk monoton setpts-udtryk med (PTS-STARTPTS)*TB (aldrig NaN ved -ss)."""
+    ramp = getattr(seg, "speed_ramp", "none")
+    strength = float(getattr(seg, "speed_ramp_strength", 0.5))
+    if ramp == "none" or strength <= 0.01:
+        return f"setpts=(PTS-STARTPTS)/{eff_speed:.6f}"
+    s = max(0.05, min(0.85, strength))
+    u = f"min(1,max(0,((PTS-STARTPTS)*TB)/{max(1e-4, src_dur):.6f}))"
+    if ramp == "ramp_in":
+        p = 1.0 + 1.4 * s
+        g_expr = f"pow({u},{p:.4f})"
+    elif ramp == "ramp_out":
+        p = 1.0 + 1.4 * s
+        g_expr = f"(1-pow(1-{u},{p:.4f}))"
+    elif ramp == "pulse_dip":
+        a = max(0.2, 1.0 - 0.85 * s)
+        g_expr = f"({a:.4f}*{u}+{1.0 - a:.4f}*(3*pow({u},2)-2*pow({u},3)))"
+    else:  # burst_mid
+        k = min(0.75, 0.9 * s)
+        g_expr = f"({u}+{k:.4f}*sin(2*PI*{u})/(2*PI))"
+    return f"setpts='({max(0.04, tl_dur):.6f}*{g_expr})/TB'"
+
+
+def probe_media_streams(mp4_path: Path) -> dict:
+    """Probe MP4 video/audio streams and duration via ffprobe."""
+    proc = subprocess.run(
+        [
+            get_ffprobe_bin(), "-v", "error",
+            "-show_streams", "-show_format", "-of", "json", str(mp4_path),
+        ],
+        capture_output=True, text=True, timeout=15,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        return {"exists": mp4_path.exists(), "video_streams": 0, "audio_streams": 0, "duration_sec": 0.0}
+    data = json.loads(proc.stdout)
+    streams = data.get("streams") or []
+    v_streams = [s for s in streams if s.get("codec_type") == "video"]
+    a_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    fmt = data.get("format") or {}
+    v0 = v_streams[0] if v_streams else {}
+    return {
+        "exists": mp4_path.exists(),
+        "video_streams": len(v_streams),
+        "audio_streams": len(a_streams),
+        "width": int(v0.get("width") or 0),
+        "height": int(v0.get("height") or 0),
+        "codec_name": v0.get("codec_name"),
+        "r_frame_rate": v0.get("r_frame_rate"),
+        "duration_sec": round(float(fmt.get("duration") or 0.0), 4),
+        "size_bytes": int(fmt.get("size") or (mp4_path.stat().st_size if mp4_path.exists() else 0)),
+    }
+
+
+def remux_silent_mp4(src_mp4: Path, dst_mp4: Path) -> dict:
+    """Kopier videostream tabsfrit uden lydspor (-c:v copy -an) og verificér 0 audio streams."""
+    dst_mp4.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(src_mp4), "-c:v", "copy", "-an", "-movflags", "+faststart", str(dst_mp4),
+        ],
+        check=True,
+    )
+    info = probe_media_streams(dst_mp4)
+    if not info.get("exists") or info.get("video_streams", 0) < 1 or info.get("audio_streams", 1) != 0:
+        raise RuntimeError(f"Lydløs eksport-verifikation fejlede for {dst_mp4}: {info}")
+    return info
 
 
 def load_title_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -197,14 +299,16 @@ def build_video_filter(
     bg_color: str,
     look_filter: str = "",
     exposure_filter: str = "",
+    zoom_filter: str = "",
 ) -> str:
     ff_bg = hex_to_ffmpeg_color(bg_color)
     pre_pad = ",".join(x for x in [exposure_filter, look_filter] if x)
     look_suffix = f",{pre_pad}" if pre_pad else ""
+    zoom_suffix = f",{zoom_filter}" if zoom_filter else ""
     if layout_mode == "fill":
         return (
             f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height},setsar=1{look_suffix}"
+            f"crop={width}:{height},setsar=1{zoom_suffix}{look_suffix}"
         )
     if layout_mode == "postcard":
         inner_w = int(round(width * 0.88)) // 2 * 2
@@ -212,12 +316,12 @@ def build_video_filter(
         return (
             f"scale={inner_w}:{inner_h}:force_original_aspect_ratio=decrease"
             f"{look_suffix},"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={ff_bg},setsar=1"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={ff_bg},setsar=1{zoom_suffix}"
         )
     return (
         f"scale={width}:{height}:force_original_aspect_ratio=decrease"
         f"{look_suffix},"
-        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={ff_bg},setsar=1"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={ff_bg},setsar=1{zoom_suffix}"
     )
 
 
@@ -370,6 +474,7 @@ def _render_single_v1_segment(
         return
 
     media_path = source_media_path(clip, project_root, use_originals, has_crop=(seg.crop is not None or seg.rotate_deg != 0))
+    zoom_filter = build_zoom_filter(seg, tl_dur, timeline.width, timeline.height, timeline.fps)
     vf_layout = build_video_filter(
         seg.layout_mode,
         timeline.width,
@@ -377,6 +482,7 @@ def _render_single_v1_segment(
         seg.bg_color,
         look_filter=look_filter,
         exposure_filter=exposure_filter_part(seg.gamma, seg.brightness),
+        zoom_filter=zoom_filter,
     )
     r_prefix = rotate_filter_prefix(seg.rotate_deg)
     c_prefix = crop_filter_prefix(seg.crop)
@@ -412,12 +518,13 @@ def _render_single_v1_segment(
         else:
             in_args = ["-ss", f"{eff_in_sec:.4f}", "-t", f"{src_dur:.4f}", "-i", str(media_path)]
 
+        pts_stage = build_speed_ramp_pts_expr(seg, src_dur, tl_dur, eff_speed)
         fps_stage = (
             f"minterpolate=fps={timeline.fps:.3f}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"
             if seg.optical_flow and eff_speed < 0.7 and has_filter("minterpolate")
             else f"fps={timeline.fps:.3f}"
         )
-        vf = f"{r_prefix}{c_prefix}setpts=(PTS-STARTPTS)/{eff_speed:.6f},{fps_stage},{vf_layout},format=yuv420p"
+        vf = f"{r_prefix}{c_prefix}{pts_stage},{fps_stage},{vf_layout},format=yuv420p"
         cmd = [
             get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
             *in_args, "-an", "-vf", vf, "-t", f"{tl_dur:.4f}",
@@ -500,6 +607,8 @@ def render_timeline(
     audio_start_offset_ms: int | None = None,
     silent_tail_ms: int | None = None,
     strip_audio: bool = False,
+    dual_export: bool = False,
+    silent_out_mp4: Path | None = None,
 ) -> RenderResult:
     """Render tidslinje til 24/25/30 fps H.264 MP4 med content-addressed segment-cache og parallel eksekvering."""
     t_start = time.monotonic()
@@ -677,46 +786,79 @@ def render_timeline(
             v_cur = v_next
             input_idx += 1
 
-        cmd += ["-f", "lavfi", "-t", f"{total_dur:.4f}", "-i", "anullsrc=r=48000:cl=stereo"]
-        base_a_idx = input_idx
-        input_idx += 1
-        mix_labels = [f"[{base_a_idx}:a]"]
-
-        for a_idx, (wav_p, start_sec, gain_db, fade_in, fade_out, dur_sec, kf_filter) in enumerate(audio_tracks):
-            cmd += ["-i", str(wav_p)]
-            delay_ms = max(0, int(round(start_sec * 1000)))
-            chain = [f"volume={gain_db:.2f}dB"]
-            if kf_filter:
-                chain.append(kf_filter)
-            if fade_in > 0:
-                chain.append(f"afade=t=in:st=0:d={fade_in:.3f}")
-            if fade_out > 0 and dur_sec > fade_out:
-                chain.append(f"afade=t=out:st={max(0.0, dur_sec - fade_out):.3f}:d={fade_out:.3f}")
-            if delay_ms > 0:
-                chain.append(f"adelay={delay_ms}|{delay_ms}")
-            lbl = f"[a_tr_{a_idx}]"
-            filter_parts.append(f"[{input_idx}:a]{','.join(chain)}{lbl}")
-            mix_labels.append(lbl)
+        # Deterministiske post-grade HTML/SVG web overlays (EXACT BT.709 color matrix + alpha)
+        for o_idx, ov in enumerate(timeline.v2_overlays):
+            ov_fps = int(round(timeline.fps))
+            ov_res = render_web_overlay_sequence(
+                template_ref=ov.template,
+                width=timeline.width,
+                height=timeline.height,
+                fps=ov_fps,
+                duration_ms=ov.duration_sec * 1000.0,
+                props=ov.props,
+                cache_dir=project_root / ".overlay_cache",
+                base_dirs=[project_root],
+                aspect=timeline.aspect_ratio,
+                require_non_empty=ov.require_non_empty,
+            )
+            ov_dir = Path(ov_res["cacheDir"])
+            cmd += ["-framerate", str(ov_fps), "-start_number", "0", "-i", str(ov_dir / "frame_%06d.png")]
+            ov_lbl = f"[webov_{o_idx}]"
+            v_next = f"[v_webov_{o_idx}]"
+            ov_chain = [f"setpts=PTS-STARTPTS+{ov.start_sec:.4f}/TB", "format=rgba"]
+            if ov.opacity < 0.999:
+                ov_chain.append(f"colorchannelmixer=aa={max(0.0, min(1.0, ov.opacity)):.4f}")
+            # Convert RGBA -> YUVA444P using BT.709 TV matrix so saturated brand hexes stay accurate post-grade.
+            ov_chain.append("scale=out_color_matrix=bt709:out_range=tv,format=yuva444p")
+            filter_parts.append(f"[{input_idx}:v]{','.join(ov_chain)}{ov_lbl}")
+            t_end = ov.start_sec + ov.duration_sec
+            filter_parts.append(
+                f"{v_cur}{ov_lbl}overlay=0:0:eof_action=pass:format=yuv444:enable='between(t,{ov.start_sec:.4f},{t_end:.4f})'{v_next}"
+            )
+            v_cur = v_next
             input_idx += 1
 
-        eff_lufs = target_lufs if target_lufs is not None else timeline.target_lufs
-        use_loudnorm = eff_lufs is not None and has_filter("loudnorm")
-        if len(mix_labels) == 1:
-            if use_loudnorm:
-                filter_parts.append(f"{mix_labels[0]}loudnorm=I={eff_lufs:.1f}:TP=-1.5:LRA=11,alimiter=limit=0.95[a_out]")
-            else:
-                filter_parts.append(f"{mix_labels[0]}acopy[a_out]")
-        else:
-            if use_loudnorm:
-                filter_parts.append(
-                    f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:normalize=0,loudnorm=I={eff_lufs:.1f}:TP=-1.5:LRA=11,alimiter=limit=0.95[a_out]"
-                )
-            else:
-                filter_parts.append(
-                    f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:normalize=0,alimiter=limit=0.95[a_out]"
-                )
+        if not strip_audio:
+            cmd += ["-f", "lavfi", "-t", f"{total_dur:.4f}", "-i", "anullsrc=r=48000:cl=stereo"]
+            base_a_idx = input_idx
+            input_idx += 1
+            mix_labels = [f"[{base_a_idx}:a]"]
 
-        filter_parts.append(f"{v_cur}setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[v_out]")
+            for a_idx, (wav_p, start_sec, gain_db, fade_in, fade_out, dur_sec, kf_filter) in enumerate(audio_tracks):
+                cmd += ["-i", str(wav_p)]
+                delay_ms = max(0, int(round(start_sec * 1000)))
+                chain = [f"volume={gain_db:.2f}dB"]
+                if kf_filter:
+                    chain.append(kf_filter)
+                if fade_in > 0:
+                    chain.append(f"afade=t=in:st=0:d={fade_in:.3f}")
+                if fade_out > 0 and dur_sec > fade_out:
+                    chain.append(f"afade=t=out:st={max(0.0, dur_sec - fade_out):.3f}:d={fade_out:.3f}")
+                if delay_ms > 0:
+                    chain.append(f"adelay={delay_ms}|{delay_ms}")
+                lbl = f"[a_tr_{a_idx}]"
+                filter_parts.append(f"[{input_idx}:a]{','.join(chain)}{lbl}")
+                mix_labels.append(lbl)
+                input_idx += 1
+
+            eff_lufs = target_lufs if target_lufs is not None else timeline.target_lufs
+            use_loudnorm = eff_lufs is not None and has_filter("loudnorm")
+            if len(mix_labels) == 1:
+                if use_loudnorm:
+                    filter_parts.append(f"{mix_labels[0]}loudnorm=I={eff_lufs:.1f}:TP=-1.5:LRA=11,alimiter=limit=0.95[a_out]")
+                else:
+                    filter_parts.append(f"{mix_labels[0]}acopy[a_out]")
+            else:
+                if use_loudnorm:
+                    filter_parts.append(
+                        f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:normalize=0,loudnorm=I={eff_lufs:.1f}:TP=-1.5:LRA=11,alimiter=limit=0.95[a_out]"
+                    )
+                else:
+                    filter_parts.append(
+                        f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:normalize=0,alimiter=limit=0.95[a_out]"
+                    )
+
+        filter_parts.append(f"{v_cur}format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[v_out]")
         v_cur = "[v_out]"
 
         if strip_audio:
@@ -737,6 +879,17 @@ def render_timeline(
             ]
         subprocess.run(cmd, check=True)
 
+    silent_path_str: str | None = None
+    a_prev: int | None = None
+    a_sil: int | None = None
+    if dual_export and not strip_audio:
+        target_silent = silent_out_mp4 or out_mp4.with_name(f"{out_mp4.stem}_lydloes.mp4")
+        sil_info = remux_silent_mp4(out_mp4, target_silent)
+        prev_info = probe_media_streams(out_mp4)
+        silent_path_str = str(target_silent)
+        a_prev = prev_info.get("audio_streams")
+        a_sil = sil_info.get("audio_streams")
+
     return RenderResult(
         out_mp4=str(out_mp4),
         duration_sec=round(total_dur, 3),
@@ -744,4 +897,7 @@ def render_timeline(
         cache_hits=cache_hits,
         cache_misses=cache_misses,
         elapsed_sec=round(time.monotonic() - t_start, 2),
+        silent_out_mp4=silent_path_str,
+        audio_streams_preview=a_prev,
+        audio_streams_silent=a_sil,
     )

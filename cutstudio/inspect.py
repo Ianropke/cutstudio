@@ -357,3 +357,206 @@ def extract_frame_anchor(
         },
     }
     return im, info
+
+
+def render_timeline_frame_preview(
+    timeline: Timeline,
+    index: ClipsIndex,
+    project_root: Path,
+    time_sec: float,
+    width: int = 420,
+) -> Image.Image:
+    """Hurtig frame-preview af tidslinje (V1 layout/crop + V2 titelkort + V2 web overlays) til visuel diff."""
+    from cutstudio.renderer import render_title_card_png
+    from cutstudio.web_overlay import render_web_overlay_frame
+
+    W = max(64, int(width))
+    H = max(64, int(round(W * (timeline.height / max(1, timeline.width)))))
+    canvas = Image.new("RGBA", (W, H), (24, 24, 28, 255))
+    clips_map = index.by_id()
+    layout = timeline.computed_v1_layout()
+    t = max(0.0, float(time_sec))
+
+    active_item = None
+    for item in layout:
+        if item["timeline_start"] <= t < item["timeline_end"]:
+            active_item = item
+            break
+    if active_item is None and layout:
+        active_item = layout[-1] if t >= layout[-1]["timeline_end"] else layout[0]
+
+    if active_item is not None:
+        seg = active_item["segment"]
+        clip = clips_map.get(seg.clip_id)
+        if clip is not None:
+            local_t = seg.in_sec + max(0.0, t - float(active_item["timeline_start"])) * seg.speed
+            if clip.media_type != "image":
+                local_t = min(max(0.0, local_t), max(0.0, clip.duration_sec - 0.04))
+            try:
+                media_p = resolve_clip_media(clip, project_root, prefer_proxy=True)
+                fr = extract_frame_image(media_p, local_t, max_w=W, media_type=clip.media_type, crop=seg.crop)
+                bg_hex = seg.bg_color or "#F4EFE6"
+                try:
+                    bg_im = Image.new("RGBA", (W, H), bg_hex)
+                except Exception:
+                    bg_im = Image.new("RGBA", (W, H), (244, 239, 230, 255))
+                if seg.layout_mode == "fill":
+                    fr_fit = ImageOps.fit(fr, (W, H), method=Image.Resampling.BILINEAR)
+                    bg_im.alpha_composite(fr_fit.convert("RGBA"), (0, 0))
+                else:
+                    pad_frac = 0.06 if seg.layout_mode == "postcard" else 0.0
+                    inner_w = max(8, int(round(W * (1.0 - 2 * pad_frac))))
+                    inner_h = max(8, int(round(H * (1.0 - 2 * pad_frac))))
+                    fr_c = ImageOps.contain(fr, (inner_w, inner_h), method=Image.Resampling.BILINEAR)
+                    ox = (W - fr_c.size[0]) // 2
+                    oy = (H - fr_c.size[1]) // 2
+                    bg_im.alpha_composite(fr_c.convert("RGBA"), (ox, oy))
+                canvas = bg_im
+            except Exception:
+                pass
+
+    # Active V2 title cards
+    for card in timeline.v2_titles:
+        if card.start_sec <= t <= card.start_sec + card.duration_sec:
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                tmp_png = Path(tf.name)
+            try:
+                render_title_card_png(card, timeline.width, timeline.height, tmp_png)
+                with Image.open(tmp_png) as tc_im:
+                    tc_resized = tc_im.convert("RGBA").resize((W, H), Image.Resampling.BILINEAR)
+                canvas.alpha_composite(tc_resized)
+            finally:
+                tmp_png.unlink(missing_ok=True)
+
+    # Active V2 web overlays (cached CDP frames)
+    for ov in timeline.v2_overlays:
+        if ov.start_sec <= t <= ov.start_sec + ov.duration_sec:
+            try:
+                ov_im, _ = render_web_overlay_frame(
+                    template_ref=ov.template,
+                    width=timeline.width,
+                    height=timeline.height,
+                    fps=int(round(timeline.fps)),
+                    t_ms=(t - ov.start_sec) * 1000.0,
+                    duration_ms=ov.duration_sec * 1000.0,
+                    props=ov.props,
+                    cache_dir=project_root / ".overlay_cache",
+                    base_dirs=[project_root],
+                    aspect=timeline.aspect_ratio,
+                    require_non_empty=False,
+                )
+                if ov_im.size != (W, H):
+                    ov_im = ov_im.resize((W, H), Image.Resampling.LANCZOS)
+                if ov.opacity < 0.999:
+                    ov_im.putalpha(ov_im.getchannel("A").point(lambda v: int(v * ov.opacity)))
+                canvas.alpha_composite(ov_im)
+            except Exception:
+                pass
+
+    return canvas.convert("RGB")
+
+
+def _compute_diff_panel(img_a: Image.Image, img_b: Image.Image, threshold: int = 4, gain: float = 4.0) -> tuple[Image.Image, dict]:
+    a_rgb = img_a.convert("RGB")
+    b_rgb = img_b.convert("RGB")
+    if a_rgb.size != b_rgb.size:
+        b_rgb = b_rgb.resize(a_rgb.size, Image.Resampling.BILINEAR)
+    arr_a = np.asarray(a_rgb, dtype=np.int16)
+    arr_b = np.asarray(b_rgb, dtype=np.int16)
+    abs_diff = np.abs(arr_b - arr_a)
+    max_ch = abs_diff.max(axis=2)
+    mask = max_ch > int(threshold)
+    total_px = max(1, int(max_ch.size))
+    changed_px = int(np.count_nonzero(mask))
+    gray = (0.299 * arr_b[:, :, 0] + 0.587 * arr_b[:, :, 1] + 0.114 * arr_b[:, :, 2]) * 0.28
+    out = np.stack([gray, gray, gray], axis=2)
+    if changed_px > 0:
+        mag = np.clip(max_ch.astype(np.float32) * float(gain), 60.0, 255.0)
+        out[mask, 0] = mag[mask]
+        out[mask, 1] = np.clip(mag[mask] * 0.14, 0.0, 64.0)
+        out[mask, 2] = np.clip(mag[mask] * 0.65, 40.0, 220.0)
+    diff_im = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode="RGB")
+    bbox = None
+    if changed_px > 0:
+        ys, xs = np.nonzero(mask)
+        bbox = [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1]
+        ImageDraw.Draw(diff_im).rectangle(
+            (bbox[0], bbox[1], max(bbox[0], bbox[2] - 1), max(bbox[1], bbox[3] - 1)),
+            outline=(0, 235, 255),
+            width=2,
+        )
+    return diff_im, {
+        "changed_pixels": changed_px,
+        "total_pixels": total_px,
+        "changed_pct": round((changed_px / float(total_px)) * 100.0, 4),
+        "mean_abs_diff": round(float(abs_diff.mean()), 4),
+        "max_delta": int(max_ch.max()) if max_ch.size else 0,
+        "changed_bbox": bbox,
+    }
+
+
+def render_timeline_visual_diff(
+    tl_a: Timeline,
+    tl_b: Timeline,
+    index: ClipsIndex,
+    project_root: Path,
+    times_sec: list[float] | None = None,
+    width: int = 420,
+    from_label: str = "BEFORE",
+    to_label: str = "AFTER",
+) -> tuple[Image.Image, dict]:
+    """Render 3-kolonne multimodal visuel diff (`BEFORE | AFTER | DIFF x4`) mellem to tidslinjer."""
+    if times_sec:
+        pts = [max(0.0, float(x)) for x in times_sec]
+    else:
+        max_dur = max(tl_a.total_duration_sec, tl_b.total_duration_sec, 0.2)
+        cands: list[float] = [0.0, max_dur * 0.5, max(0.0, max_dur - 1.0 / max(1.0, tl_b.fps))]
+        for ov in [*tl_a.v2_overlays, *tl_b.v2_overlays]:
+            cands.append(ov.start_sec + ov.duration_sec * 0.5)
+        for tc in [*tl_a.v2_titles, *tl_b.v2_titles]:
+            cands.append(tc.start_sec + tc.duration_sec * 0.5)
+        pts = []
+        for c in cands:
+            c_clamped = round(max(0.0, min(max_dur, c)), 2)
+            if not any(abs(c_clamped - p) < 0.08 for p in pts):
+                pts.append(c_clamped)
+        pts = sorted(pts)[:4]
+
+    rows = []
+    frame_metrics = []
+    for t in pts:
+        im_a = render_timeline_frame_preview(tl_a, index, project_root, t, width=width)
+        im_b = render_timeline_frame_preview(tl_b, index, project_root, t, width=width)
+        im_d, m = _compute_diff_panel(im_a, im_b)
+        m["time_sec"] = round(t, 3)
+        frame_metrics.append(m)
+        rows.append((f"t={t:.2f}s", im_a, im_b, im_d, m))
+
+    header_h = 32
+    pad = 12
+    cell_w = rows[0][1].size[0]
+    total_w = cell_w * 3 + pad * 4
+    total_h = sum(r[1].size[1] + header_h + pad for r in rows) + pad
+    sheet = Image.new("RGB", (total_w, total_h), (18, 20, 26))
+    dr = ImageDraw.Draw(sheet)
+    font = load_font(14)
+    y = pad
+    for lbl, im_a, im_b, im_d, m in rows:
+        dr.text((pad, y + 6), f"{lbl} · {from_label}", fill=(220, 224, 232), font=font)
+        dr.text((pad * 2 + cell_w, y + 6), f"{lbl} · {to_label}", fill=(220, 224, 232), font=font)
+        col = (255, 110, 180) if m["changed_pct"] > 0 else (130, 220, 150)
+        dr.text((pad * 3 + cell_w * 2, y + 6), f"DIFF x4 · {m['changed_pct']:.2f}% (max {m['max_delta']})", fill=col, font=font)
+        y += header_h
+        sheet.paste(im_a, (pad, y))
+        sheet.paste(im_b, (pad * 2 + cell_w, y))
+        sheet.paste(im_d, (pad * 3 + cell_w * 2, y))
+        y += im_a.size[1] + pad
+
+    overall = round(sum(m["changed_pct"] for m in frame_metrics) / max(1, len(frame_metrics)), 4)
+    return sheet, {
+        "frames": frame_metrics,
+        "overall_changed_pct": overall,
+        "any_pixel_changed": any(m["changed_pixels"] > 0 for m in frame_metrics),
+        "width": sheet.size[0],
+        "height": sheet.size[1],
+    }

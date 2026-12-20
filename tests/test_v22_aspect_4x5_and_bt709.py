@@ -161,7 +161,7 @@ def test_render_4x5_bt709_and_mcp(tmp_path: Path):
             }},
         ], tmp_path)
     }
-    assert resps[1]["result"]["serverInfo"]["version"] == __version__ == "2.2.0"
+    assert resps[1]["result"]["serverInfo"]["version"] == __version__ == "2.3.0"
     created = json.loads(resps[2]["result"]["content"][0]["text"])
     assert created["ok"] is True
     loaded = store.load_timeline("r45", "mcp_4x5")

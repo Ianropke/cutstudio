@@ -19,7 +19,9 @@ if str(ROOT) not in sys.path:
 
 from cutstudio import __version__
 from cutstudio.audio_mix import generate_auto_duck_keyframes
-from cutstudio.beats import analyze_music_profile
+from cutstudio.beat_reel import build_beat_synced_timeline, export_dual_reel
+from cutstudio.beats import analyze_music_profile, build_beat_map
+from cutstudio.song_resolver import parse_timecode_or_sec, resolve_song_guide
 from cutstudio.bridge import (
     bridge_batch_status,
     export_bridge_batch,
@@ -35,6 +37,7 @@ from cutstudio.inspect import (
     render_compare_image,
     render_strip_image,
     render_timeline_storyboard_image,
+    render_timeline_visual_diff,
     resolve_project_path,
     to_png_bytes,
 )
@@ -60,6 +63,7 @@ from cutstudio.schema import (
     Timeline,
     TitleCard,
     VideoSegment,
+    WebOverlay,
     aspect_dimensions,
     quantize_to_fps,
 )
@@ -68,7 +72,9 @@ from cutstudio.studio_fabric import (
     ALLOWED_FPS,
     ASSET_TYPES,
     BridgeSpanStore,
+    OverlayTemplateStore,
     StudioLibrary,
+    evict_lru_dir_cache,
     validate_fps,
 )
 from cutstudio.transcript_edit import (
@@ -269,6 +275,21 @@ def tool_upsert_segment(args: dict) -> dict:
     return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
 
+def tool_add_web_overlay(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    prev = store.load_timeline(pid, tid)
+    ov = WebOverlay.model_validate(args["overlay"]).model_dump()
+    data = prev.model_dump()
+    pos = next((i for i, o in enumerate(data["v2_overlays"]) if o["id"] == ov["id"]), None)
+    if pos is not None:
+        data["v2_overlays"][pos] = ov
+    else:
+        data["v2_overlays"].append(ov)
+    new_tl = Timeline.model_validate(data)
+    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+
+
 def tool_trim_segment(args: dict) -> dict:
     store = _get_store()
     pid, tid, sid = args["projectId"], args["timelineId"], args["segmentId"]
@@ -291,6 +312,12 @@ def tool_trim_segment(args: dict) -> dict:
         ("stabilize", "stabilize"),
         ("zoomStart", "zoom_start"),
         ("zoomEnd", "zoom_end"),
+        ("zoomEase", "zoom_ease"),
+        ("zoomAnchorX", "zoom_anchor_x"),
+        ("zoomAnchorY", "zoom_anchor_y"),
+        ("speedRamp", "speed_ramp"),
+        ("speedRampStrength", "speed_ramp_strength"),
+        ("transitionDurationSec", "transition_duration_sec"),
         ("videoOverride", "video_override"),
         ("videoOverrideOffsetSec", "video_override_offset_sec"),
         ("videoOverrideIsTimelineSpeed", "video_override_is_timeline_speed"),
@@ -299,6 +326,21 @@ def tool_trim_segment(args: dict) -> dict:
     ):
         if k_arg in args and args[k_arg] is not None:
             seg[k_fld] = args[k_arg]
+    new_tl = Timeline.model_validate(data)
+    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+
+
+def tool_add_web_overlay(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    prev = store.load_timeline(pid, tid)
+    ov = WebOverlay.model_validate(args["overlay"]).model_dump()
+    data = prev.model_dump()
+    pos = next((i for i, o in enumerate(data["v2_overlays"]) if o["id"] == ov["id"]), None)
+    if pos is not None:
+        data["v2_overlays"][pos] = ov
+    else:
+        data["v2_overlays"].append(ov)
     new_tl = Timeline.model_validate(data)
     return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
@@ -329,6 +371,21 @@ def tool_split_segment(args: dict) -> dict:
     return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
 
+def tool_add_web_overlay(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    prev = store.load_timeline(pid, tid)
+    ov = WebOverlay.model_validate(args["overlay"]).model_dump()
+    data = prev.model_dump()
+    pos = next((i for i, o in enumerate(data["v2_overlays"]) if o["id"] == ov["id"]), None)
+    if pos is not None:
+        data["v2_overlays"][pos] = ov
+    else:
+        data["v2_overlays"].append(ov)
+    new_tl = Timeline.model_validate(data)
+    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+
+
 def tool_reorder_segments(args: dict) -> dict:
     store = _get_store()
     pid, tid = args["projectId"], args["timelineId"]
@@ -343,6 +400,21 @@ def tool_reorder_segments(args: dict) -> dict:
     return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
 
+def tool_add_web_overlay(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    prev = store.load_timeline(pid, tid)
+    ov = WebOverlay.model_validate(args["overlay"]).model_dump()
+    data = prev.model_dump()
+    pos = next((i for i, o in enumerate(data["v2_overlays"]) if o["id"] == ov["id"]), None)
+    if pos is not None:
+        data["v2_overlays"][pos] = ov
+    else:
+        data["v2_overlays"].append(ov)
+    new_tl = Timeline.model_validate(data)
+    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+
+
 def tool_delete_segment(args: dict) -> dict:
     store = _get_store()
     pid, tid, sid = args["projectId"], args["timelineId"], args["segmentId"]
@@ -352,6 +424,21 @@ def tool_delete_segment(args: dict) -> dict:
     data["v1_segments"] = [s for s in data["v1_segments"] if s["id"] != sid]
     if len(data["v1_segments"]) == before:
         raise KeyError(f"Segment '{sid}' ikke fundet.")
+    new_tl = Timeline.model_validate(data)
+    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+
+
+def tool_add_web_overlay(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    prev = store.load_timeline(pid, tid)
+    ov = WebOverlay.model_validate(args["overlay"]).model_dump()
+    data = prev.model_dump()
+    pos = next((i for i, o in enumerate(data["v2_overlays"]) if o["id"] == ov["id"]), None)
+    if pos is not None:
+        data["v2_overlays"][pos] = ov
+    else:
+        data["v2_overlays"].append(ov)
     new_tl = Timeline.model_validate(data)
     return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
@@ -401,16 +488,150 @@ def tool_clone_aspect_variant(args: dict) -> dict:
     return _text_res(_save_and_summarize(store, pid, out_id, variant))
 
 
+def tool_resolve_song_guide(args: dict) -> dict:
+    store = _get_store()
+    pid = args["projectId"]
+    root = store.resolve_project_root(pid)
+    cache_dir = root / ".audio_cache" / "guides"
+    local_dirs = [root / "raw", Path.home() / "Music"]
+    out_bm: Path | None = None
+    if args.get("outBeatMapPath"):
+        p_bm = Path(args["outBeatMapPath"])
+        out_bm = p_bm if p_bm.is_absolute() else safe_subpath(root, str(p_bm))
+        store.assert_writable(pid, out_bm, is_edit=False)
+    res = resolve_song_guide(
+        args["query"],
+        cache_dir=cache_dir,
+        local_search_dirs=local_dirs,
+        scout_sections=bool(args.get("scoutSections", True)),
+        prefer_full_track=bool(args.get("preferFullTrack", True)),
+        section_hint=args.get("sectionHint"),
+        start_sec=args.get("startSec"),
+        end_sec=args.get("endSec"),
+        max_duration_sec=float(args.get("maxDurationSec", 30.0)),
+        build_map=bool(args.get("buildBeatMap", False)),
+        out_beat_map_path=out_bm,
+        fps=int(args.get("fps", 30)),
+    )
+    return _text_res(res)
+
+
 def tool_analyze_music_track(args: dict) -> dict:
     store = _get_store()
-    root = store.resolve_project_root(args["projectId"])
-    ap = resolve_project_path(root, args["audioPath"])
+    pid = args["projectId"]
+    root = store.resolve_project_root(pid)
+    song_query = args.get("songQuery")
+    audio_path_arg = args.get("audioPath")
+    if not audio_path_arg and not song_query:
+        raise ValueError("Angiv enten 'audioPath' eller 'songQuery'.")
+
+    start_val = parse_timecode_or_sec(args.get("startSec"))
+    end_val = parse_timecode_or_sec(args.get("endSec"))
+
+    out_bm: Path | None = None
+    if args.get("outBeatMapPath"):
+        p_bm = Path(args["outBeatMapPath"])
+        out_bm = p_bm if p_bm.is_absolute() else safe_subpath(root, str(p_bm))
+        store.assert_writable(pid, out_bm, is_edit=False)
+    exp_aud: Path | None = None
+    if args.get("exportAudioPath"):
+        p_ea = Path(args["exportAudioPath"])
+        exp_aud = p_ea if p_ea.is_absolute() else safe_subpath(root, str(p_ea))
+        store.assert_writable(pid, exp_aud, is_edit=False)
+
+    if song_query and not audio_path_arg:
+        resolved = resolve_song_guide(
+            str(song_query),
+            cache_dir=root / ".audio_cache" / "guides",
+            local_search_dirs=[root / "raw", Path.home() / "Music"],
+            scout_sections=True,
+            prefer_full_track=bool(args.get("preferFullTrack", True)),
+            section_hint=args.get("sectionHint"),
+            start_sec=start_val,
+            end_sec=end_val,
+            max_duration_sec=float(args.get("maxDurationSec", 30.0)),
+            build_map=True,
+            out_beat_map_path=out_bm,
+            fps=int(args.get("fps", 30)),
+        )
+        if not resolved.get("ok"):
+            return _text_res(resolved)
+        bmap = resolved["beat_map"]
+        if exp_aud is not None:
+            from cutstudio.beats import export_audio_excerpt
+            export_audio_excerpt(resolved["audio_path"], exp_aud, bmap["original_start_sec"], bmap["duration_sec"])
+            bmap["excerpt_audio_path"] = str(exp_aud.resolve())
+        bmap["song_resolution"] = {k: v for k, v in resolved.items() if k not in ("beat_map", "structure")}
+        return _text_res(bmap)
+
+    ap = resolve_project_path(root, str(audio_path_arg))
+    use_beat_map = any(
+        args.get(k) is not None
+        for k in ("startSec", "endSec", "maxDurationSec", "autoBpm", "outBeatMapPath", "exportAudioPath", "sectionHint")
+    )
+    if use_beat_map:
+        raw_bpm = args.get("targetBpm")
+        t_bpm = None if (args.get("autoBpm") or raw_bpm is None) else float(raw_bpm)
+        bmap = build_beat_map(
+            ap,
+            start_sec=float(start_val or 0.0),
+            end_sec=end_val,
+            max_duration_sec=float(args.get("maxDurationSec", 30.0)),
+            target_bpm=t_bpm,
+            auto_anchor=bool(args.get("autoAnchor", True)),
+            fps=int(args.get("fps", 30)),
+            out_path=out_bm,
+            export_excerpt_path=exp_aud,
+        )
+        return _text_res(bmap)
     profile = analyze_music_profile(
         ap,
-        target_bpm=float(args.get("targetBpm", 112.0)),
+        target_bpm=(None if args.get("targetBpm") is None else float(args.get("targetBpm", 112.0))),
         auto_skip_silence=bool(args.get("autoSkipSilence", True)),
     )
     return _text_res(profile)
+
+
+def tool_build_beat_synced_reel(args: dict) -> dict:
+    store = _get_store()
+    pid = args["projectId"]
+    tid = slugify(args["timelineId"])
+    res = build_beat_synced_timeline(
+        store,
+        pid,
+        tid,
+        beat_map=args.get("beatMap"),
+        beat_map_path=args.get("beatMapPath"),
+        cel_manifest_path=args.get("celManifestPath"),
+        clip_ids=args.get("clipIds"),
+        audio_path=args.get("audioPath"),
+        fps=int(args.get("fps", 30)),
+        aspect=args.get("aspect", "9:16"),
+        layout_mode=args.get("layoutMode", "fill"),
+        handle_pre_sec=float(args.get("handlePreSec", 0.25)),
+        auto_ingest_cel_clips=bool(args.get("autoIngestCelClips", True)),
+    )
+    if args.get("dualExport"):
+        out_dir_raw = args.get("outDir")
+        root = store.resolve_project_root(pid)
+        out_d = None
+        if out_dir_raw:
+            p_od = Path(out_dir_raw)
+            out_d = p_od if p_od.is_absolute() else safe_subpath(root, str(p_od))
+        exp = export_dual_reel(
+            store,
+            pid,
+            tid,
+            out_dir=out_d,
+            preview_name=str(args.get("previewName") or "preview_med_lyd.mp4"),
+            silent_name=str(args.get("silentName") or "instagram_lydloes.mp4"),
+            use_originals=bool(args.get("useOriginals", True)),
+            use_cache=bool(args.get("useCache", True)),
+            workers=int(args.get("workers", 2)),
+            beat_map=args.get("beatMap"),
+        )
+        res["export"] = exp
+    return _text_res(res)
 
 
 def tool_set_audio_track(args: dict) -> dict:
@@ -428,6 +649,21 @@ def tool_set_audio_track(args: dict) -> dict:
         items[idx_pos] = aclip
     else:
         items.append(aclip)
+    new_tl = Timeline.model_validate(data)
+    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+
+
+def tool_add_web_overlay(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    prev = store.load_timeline(pid, tid)
+    ov = WebOverlay.model_validate(args["overlay"]).model_dump()
+    data = prev.model_dump()
+    pos = next((i for i, o in enumerate(data["v2_overlays"]) if o["id"] == ov["id"]), None)
+    if pos is not None:
+        data["v2_overlays"][pos] = ov
+    else:
+        data["v2_overlays"].append(ov)
     new_tl = Timeline.model_validate(data)
     return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
@@ -467,6 +703,21 @@ def tool_add_title_card(args: dict) -> dict:
         data["v2_titles"][pos] = card
     else:
         data["v2_titles"].append(card)
+    new_tl = Timeline.model_validate(data)
+    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+
+
+def tool_add_web_overlay(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    prev = store.load_timeline(pid, tid)
+    ov = WebOverlay.model_validate(args["overlay"]).model_dump()
+    data = prev.model_dump()
+    pos = next((i for i, o in enumerate(data["v2_overlays"]) if o["id"] == ov["id"]), None)
+    if pos is not None:
+        data["v2_overlays"][pos] = ov
+    else:
+        data["v2_overlays"].append(ov)
     new_tl = Timeline.model_validate(data)
     return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
@@ -631,10 +882,83 @@ def tool_validate_timeline_qa(args: dict) -> dict:
 def tool_undo_or_diff_timeline(args: dict) -> dict:
     store = _get_store()
     pid, tid = args["projectId"], args["timelineId"]
-    action = args.get("action", "diff")
+    action = str(args.get("action", "diff") or "diff").strip().lower()
     if action == "undo":
-        restored = store.undo_timeline(pid, tid)
-        return _text_res({"ok": True, "action": "undo", "timelineId": tid, "duration_sec": round(restored.total_duration_sec, 3), "segments": len(restored.v1_segments)})
+        res = store.rollback_timeline(pid, tid, snapshot_id=args.get("snapshotId"))
+        restored = res["restored"]
+        return _text_res({
+            "ok": True,
+            "action": "undo",
+            "timelineId": tid,
+            "restoredSnapshotId": res["restored_snapshot_id"],
+            "preRollbackSnapshotId": res["pre_rollback_snapshot_id"],
+            "historyCount": res["history_count"],
+            "duration_sec": round(restored.total_duration_sec, 3),
+            "segments": len(restored.v1_segments),
+        })
+    if action == "rollback":
+        res = store.rollback_timeline(pid, tid, snapshot_id=args.get("snapshotId"))
+        restored = res["restored"]
+        return _text_res({
+            "ok": True,
+            "action": "rollback",
+            "timelineId": tid,
+            "restoredSnapshotId": res["restored_snapshot_id"],
+            "preRollbackSnapshotId": res["pre_rollback_snapshot_id"],
+            "historyCount": res["history_count"],
+            "duration_sec": round(restored.total_duration_sec, 3),
+            "segments": len(restored.v1_segments),
+        })
+    if action == "history":
+        items = store.list_timeline_history(pid, tid, limit=int(args.get("limit") or 20))
+        return _text_res({"ok": True, "projectId": pid, "timelineId": tid, "count": len(items), "history": items})
+    if action == "prune_history":
+        res = store.prune_timeline_history(
+            pid,
+            timeline_id=(None if args.get("allTimelines") else tid),
+            max_snapshots=(int(args["maxSnapshots"]) if args.get("maxSnapshots") is not None else None),
+            max_bytes=int(args.get("maxHistoryMb") or 128) * 1024 * 1024,
+        )
+        return _text_res({"ok": True, "projectId": pid, "timelineId": tid, **res})
+    if action == "visual_diff":
+        root = store.resolve_project_root(pid)
+        idx = store.load_index(pid)
+        cur_tl = store.load_timeline(pid, tid)
+        if args.get("fromSnapshotId"):
+            tl_a = store.load_timeline_snapshot(pid, tid, args["fromSnapshotId"])
+            lbl_a = str(args["fromSnapshotId"])
+        elif args.get("otherTimelineId"):
+            tl_a = store.load_timeline(pid, args["otherTimelineId"])
+            lbl_a = str(args["otherTimelineId"])
+        else:
+            raw_cur = store.timeline_path(pid, tid).read_text(encoding="utf-8")
+            snap_id = store.resolve_snapshot_id(pid, tid, current_raw=raw_cur)
+            tl_a = store.load_timeline_snapshot(pid, tid, snap_id)
+            lbl_a = snap_id
+        if args.get("toSnapshotId"):
+            tl_b = store.load_timeline_snapshot(pid, tid, args["toSnapshotId"])
+            lbl_b = str(args["toSnapshotId"])
+        else:
+            tl_b = cur_tl
+            lbl_b = "current"
+        struct_diff = store.diff_timelines(tl_a, tl_b, lbl_a, lbl_b).model_dump()
+        sheet, vis_metrics = render_timeline_visual_diff(
+            tl_a,
+            tl_b,
+            idx,
+            root,
+            times_sec=args.get("timesSec"),
+            width=int(args.get("width") or 420),
+            from_label=lbl_a,
+            to_label=lbl_b,
+        )
+        if args.get("outPath"):
+            out_p = Path(args["outPath"])
+            dest = out_p if out_p.is_absolute() else safe_subpath(root, str(out_p))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            sheet.save(dest, format="PNG")
+            vis_metrics["outPath"] = str(dest)
+        return _img_res(sheet, json.dumps({"ok": True, "projectId": pid, "timelineId": tid, "structuralDiff": struct_diff, "visualDiff": vis_metrics}, ensure_ascii=False, indent=2))
     other_id = args.get("otherTimelineId") or tid
     tl_a = store.load_timeline(pid, tid)
     tl_b = store.load_timeline(pid, other_id)
@@ -647,7 +971,16 @@ def tool_render_timeline(args: dict) -> dict:
     root = store.resolve_project_root(pid)
     tl = store.load_timeline(pid, tid)
     idx = store.load_index(pid)
-    out_p = safe_subpath(root, "exports", f"{slugify(tid)}.mp4")
+    if args.get("outPath"):
+        p_out = Path(args["outPath"])
+        out_p = p_out if p_out.is_absolute() else safe_subpath(root, str(p_out))
+    else:
+        out_p = safe_subpath(root, "exports", f"{slugify(tid)}.mp4")
+    silent_p: Path | None = None
+    if args.get("silentOutPath"):
+        p_sil = Path(args["silentOutPath"])
+        silent_p = p_sil if p_sil.is_absolute() else safe_subpath(root, str(p_sil))
+        store.assert_writable(pid, silent_p, is_edit=False)
     store.assert_writable(pid, out_p, is_edit=False)
     res = render_timeline(
         tl, idx, root, out_p,
@@ -659,6 +992,8 @@ def tool_render_timeline(args: dict) -> dict:
         audio_start_offset_ms=args.get("audioStartOffsetMs"),
         silent_tail_ms=args.get("silentTailMs"),
         strip_audio=bool(args.get("stripAudio", False)),
+        dual_export=bool(args.get("dualExport", False)),
+        silent_out_mp4=silent_p,
     )
     return _text_res(res.model_dump())
 
@@ -693,6 +1028,7 @@ def tool_studio_library(args: dict) -> dict:
     action = str(args.get("action") or "status").strip().lower()
     store = _get_store()
     lib = StudioLibrary(args.get("libraryRoot"))
+    ov_store = OverlayTemplateStore(args.get("libraryRoot"))
     if action == "status":
         return _text_res(lib.status(cutstudio_workspace=store.workspace_root))
     if action == "list":
@@ -717,6 +1053,35 @@ def tool_studio_library(args: dict) -> dict:
         return _text_res({"ok": True, "asset": doc})
     if action == "delete":
         return _text_res({"ok": True, "deleted": lib.delete(args["assetType"], args["assetId"])})
+    if action == "list_overlays":
+        items = ov_store.list_templates(query=args.get("query"), resolve_paths=bool(args.get("resolvePaths", False)))
+        return _text_res({"ok": True, "count": len(items), "items": items})
+    if action == "get_overlay":
+        return _text_res(ov_store.get(args["templateId"], resolve_paths=bool(args.get("resolvePaths", True))))
+    if action == "upsert_overlay":
+        pl = args.get("payload") or {}
+        doc = ov_store.upsert(
+            template_id=args.get("templateId") or pl.get("id") or pl.get("name"),
+            name=pl.get("name") or args.get("templateId"),
+            entry_html=args.get("entryHtml") or pl.get("entryHtml"),
+            description=pl.get("description") or "",
+            default_props=pl.get("defaultProps"),
+            assets=pl.get("assets"),
+            copy_files=bool(args.get("copyMedia", True)),
+        )
+        return _text_res({"ok": True, "template": doc})
+    if action == "delete_overlay":
+        return _text_res({"ok": True, "deleted": ov_store.delete(args["templateId"])})
+    if action == "prune_cache":
+        pid = args.get("projectId")
+        if not pid:
+            raise ValueError("prune_cache i CutStudio kræver projectId.")
+        root = store.resolve_project_root(pid)
+        max_ov_mb = max(1, int(args.get("maxOverlayCacheMb") or os.environ.get("CUTSTUDIO_OVERLAY_CACHE_MAX_MB", "512")))
+        max_hist_mb = max(1, int(args.get("maxHistoryMb") or 128))
+        ev_ov = evict_lru_dir_cache(root / ".overlay_cache", max_ov_mb * 1024 * 1024)
+        ev_hist = store.prune_timeline_history(pid, max_bytes=max_hist_mb * 1024 * 1024)
+        return _text_res({"ok": True, "projectId": pid, "overlayCache": {"maxOverlayCacheMb": max_ov_mb, **ev_ov}, "timelineHistory": ev_hist})
     if action == "resolve":
         return _text_res(lib.resolve_ref(args["uri"]))
     raise ValueError(f"Ukendt studio_library action: '{action}'")
@@ -958,7 +1323,7 @@ TOOLS = [
     ("create_timeline", "Opret ny tom tidslinje (16:9 eller 9:16).", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "name": {"type": "string"},
-            "version": {"type": "string"}, "aspect": {"type": "string", "enum": ["16:9", "9:16", "4:5"]}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)}, "description": {"type": "string"},
+            "version": {"type": "string"}, "aspect": {"type": "string", "enum": ["16:9", "9:16", "4:5", "1:1"]}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)}, "description": {"type": "string"},
             "audioStartOffsetMs": {"type": "integer"}, "muteMusicOnExport": {"type": "boolean"}, "silentTailMs": {"type": "integer"},
         }}, tool_create_timeline),
     ("upsert_segment", "Indsæt eller opdatér et V1 VideoSegment med Pydantic-validering og automatisk snapshot.", {
@@ -973,6 +1338,10 @@ TOOLS = [
             "audioOutOffset": {"type": "number"}, "transitionIn": {"type": "string"},
             "gamma": {"type": "number"}, "brightness": {"type": "number"}, "stabilize": {"type": "boolean"},
             "zoomStart": {"type": "number"}, "zoomEnd": {"type": "number"},
+            "zoomEase": {"type": "string", "enum": ["linear", "ease_in", "ease_out", "ease_in_out", "punch_in", "punch_out"]},
+            "zoomAnchorX": {"type": "number"}, "zoomAnchorY": {"type": "number"},
+            "speedRamp": {"type": "string", "enum": ["none", "ramp_in", "ramp_out", "pulse_dip", "burst_mid"]},
+            "speedRampStrength": {"type": "number"}, "transitionDurationSec": {"type": "number"},
             "videoOverride": {"type": "string"}, "videoOverrideOffsetSec": {"type": "number"},
             "videoOverrideIsTimelineSpeed": {"type": "boolean"}, "libraryRefs": {"type": "array"}, "note": {"type": "string"},
         }}, tool_trim_segment),
@@ -1004,10 +1373,37 @@ TOOLS = [
             "projectId": {"type": "string"}, "sourceTimelineId": {"type": "string"}, "outTimelineId": {"type": "string"},
             "targetAspect": {"type": "string", "enum": ["16:9", "9:16", "4:5"]}, "version": {"type": "string"},
         }}, tool_clone_aspect_variant),
-    ("analyze_music_track", "Mål indledende stilhed, BPM, beat-grid, bars, stærke accenter og 2s RMS-kurve i lydfil.", {
-        "type": "object", "required": ["projectId", "audioPath"], "properties": {
-            "projectId": {"type": "string"}, "audioPath": {"type": "string"}, "targetBpm": {"type": "number"}, "autoSkipSilence": {"type": "boolean"},
+    ("resolve_song_guide", "Slå sangnavn op (lokal -> yt-dlp fuldt studiemaster -> officiel 30s preview fallback), mål BPM fra bølgeformen og udtræk hele sangens sektioner + anbefalede Reel-udsnit.", {
+        "type": "object", "required": ["projectId", "query"], "properties": {
+            "projectId": {"type": "string"}, "query": {"type": "string"},
+            "scoutSections": {"type": "boolean"}, "preferFullTrack": {"type": "boolean"},
+            "sectionHint": {"type": "string"},
+            "startSec": {"type": ["number", "string"]}, "endSec": {"type": ["number", "string"]},
+            "maxDurationSec": {"type": "number"}, "buildBeatMap": {"type": "boolean"},
+            "outBeatMapPath": {"type": "string"}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)},
+        }}, tool_resolve_song_guide),
+    ("analyze_music_track", "Mål indledende stilhed, BPM, beat-grid, bars, stærke accenter, 2s RMS-kurve eller byg komplet beat_map.json v1.0 fra lokal fil eller songQuery.", {
+        "type": "object", "required": ["projectId"], "properties": {
+            "projectId": {"type": "string"}, "audioPath": {"type": "string"}, "songQuery": {"type": "string"},
+            "sectionHint": {"type": "string"}, "preferFullTrack": {"type": "boolean"},
+            "targetBpm": {"type": "number"}, "autoSkipSilence": {"type": "boolean"},
+            "startSec": {"type": ["number", "string"]}, "endSec": {"type": ["number", "string"]}, "maxDurationSec": {"type": "number"},
+            "autoBpm": {"type": "boolean"}, "autoAnchor": {"type": "boolean"}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)},
+            "outBeatMapPath": {"type": "string"}, "exportAudioPath": {"type": "string"},
         }}, tool_analyze_music_track),
+    ("build_beat_synced_reel", "Byg beat-synced 9:16 Instagram Reel-tidslinje ud fra beat_map.json og CelStudio manifest (med valgfri dobbelt eksport).", {
+        "type": "object", "required": ["projectId", "timelineId"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"},
+            "beatMap": {"type": "object"}, "beatMapPath": {"type": "string"},
+            "celManifestPath": {"type": "string"}, "clipIds": {"type": "array", "items": {"type": "string"}},
+            "audioPath": {"type": "string"}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)},
+            "aspect": {"type": "string", "enum": ["9:16", "4:5", "1:1", "16:9"]},
+            "layoutMode": {"type": "string", "enum": ["fill", "postcard", "fit"]},
+            "handlePreSec": {"type": "number"}, "autoIngestCelClips": {"type": "boolean"},
+            "dualExport": {"type": "boolean"}, "outDir": {"type": "string"},
+            "previewName": {"type": "string"}, "silentName": {"type": "string"},
+            "useOriginals": {"type": "boolean"}, "useCache": {"type": "boolean"}, "workers": {"type": "integer"},
+        }}, tool_build_beat_synced_reel),
     ("set_audio_track", "Tilføj/opdatér lydklip på A1 (vo), A2 (sfx — også 'preset:whoosh' m.fl.) eller A3 (music).", {
         "type": "object", "required": ["projectId", "timelineId", "track", "clip"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "track": {"type": "string", "enum": ["vo", "sfx", "music"]}, "clip": {"type": "object"},
@@ -1021,6 +1417,10 @@ TOOLS = [
         "type": "object", "required": ["projectId", "timelineId", "card"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "card": {"type": "object"},
         }}, tool_add_title_card),
+    ("add_web_overlay", "Tilføj eller opdatér deterministisk V2 HTML/SVG motion overlay (post-grade, content-addressed cache, studio:// URIs).", {
+        "type": "object", "required": ["projectId", "timelineId", "overlay"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "overlay": {"type": "object"},
+        }}, tool_add_web_overlay),
     ("inspect_cut_strip", "Render 12-frame kontaktark omkring tidspunkt (returnerer inline PNG til visuel inspektion).", {
         "type": "object", "required": ["projectId", "clipId", "centerSec"], "properties": {
             "projectId": {"type": "string"}, "clipId": {"type": "string"}, "centerSec": {"type": "number"},
@@ -1059,10 +1459,15 @@ TOOLS = [
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "siblingTimelineId": {"type": "string"},
         }}, tool_validate_timeline_qa),
-    ("undo_or_diff_timeline", "Fortryd seneste ændring via snapshot ('undo') eller sammenlign to tidslinjer ('diff').", {
+    ("undo_or_diff_timeline", "Ikke-destruktiv snapshot-historik ('history', 'undo', 'rollback', 'prune_history') samt strukturel ('diff') og multimodal visuel diff ('visual_diff').", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
-            "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "action": {"type": "string", "enum": ["diff", "undo"]},
-            "otherTimelineId": {"type": "string"},
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"},
+            "action": {"type": "string", "enum": ["diff", "undo", "rollback", "history", "visual_diff", "prune_history"]},
+            "otherTimelineId": {"type": "string"}, "snapshotId": {"type": "string"},
+            "fromSnapshotId": {"type": "string"}, "toSnapshotId": {"type": "string"},
+            "limit": {"type": "integer"}, "timesSec": {"type": "array", "items": {"type": "number"}},
+            "width": {"type": "integer"}, "outPath": {"type": "string"},
+            "maxSnapshots": {"type": "integer"}, "maxHistoryMb": {"type": "integer"}, "allTimelines": {"type": "boolean"},
         }}, tool_undo_or_diff_timeline),
     ("render_timeline", "Render tidslinje til 24/25/30 fps H.264 MP4 med content-addressed segment-cache og parallel eksekvering.", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
@@ -1070,18 +1475,21 @@ TOOLS = [
             "useCache": {"type": "boolean"}, "workers": {"type": "integer"}, "targetLufs": {"type": "number"},
             "muteMusicOnExport": {"type": "boolean"}, "audioStartOffsetMs": {"type": "integer"},
             "silentTailMs": {"type": "integer"}, "stripAudio": {"type": "boolean"},
+            "dualExport": {"type": "boolean"}, "outPath": {"type": "string"}, "silentOutPath": {"type": "string"},
         }}, tool_render_timeline),
     ("export_interchange", "Eksportér tidslinje til FCPXML 1.10 (DaVinci Resolve m/volume-keyframes, titler & markers), OTIO og/eller SRT undertekster.", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "format": {"type": "string", "enum": ["fcpxml", "otio", "srt", "both", "all"]},
         }}, tool_export_interchange),
-    ("studio_library", "Administrér Shared Studio Library (~/StudioLibrary) på tværs af CutStudio og CelStudio samt resource-status.", {
+    ("studio_library", "Administrér Shared Studio Library (~/StudioLibrary) inkl. delte overlay-skabeloner på tværs af CutStudio og CelStudio samt resource-status.", {
         "type": "object", "required": ["action"], "properties": {
-            "action": {"type": "string", "enum": ["status", "list", "get", "upsert", "delete", "resolve"]},
+            "action": {"type": "string", "enum": ["status", "list", "get", "upsert", "delete", "resolve", "list_overlays", "get_overlay", "upsert_overlay", "delete_overlay", "prune_cache"]},
             "assetType": {"type": "string", "enum": list(ASSET_TYPES)},
-            "assetId": {"type": "string"}, "payload": {"type": "object"},
+            "assetId": {"type": "string"}, "templateId": {"type": "string"}, "entryHtml": {"type": "string"},
+            "projectId": {"type": "string"}, "payload": {"type": "object"},
             "query": {"type": "string"}, "uri": {"type": "string"},
             "copyMedia": {"type": "boolean"}, "resolvePaths": {"type": "boolean"}, "libraryRoot": {"type": "string"},
+            "maxOverlayCacheMb": {"type": "integer"}, "maxHistoryMb": {"type": "integer"},
         }}, tool_studio_library),
     ("bridge_span", "Tovejs BridgeSpan-kontrakt mellem CutStudio og CelStudio (export, import, status, list, batch_export, batch_status, batch_import) m. SHA-256 cache-invalidering.", {
         "type": "object", "required": ["action"], "properties": {

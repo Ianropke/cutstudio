@@ -51,7 +51,7 @@ def compute_segment_cache_key(
         panel_fps.append({"panel": p.model_dump(), "fp": p_fp})
 
     payload = {
-        "schema": "cutstudio_seg_v1",
+        "schema": "cutstudio_seg_v2",
         "media_fp": media_fp,
         "lut_fp": lut_fp,
         "w": timeline.width,
@@ -73,6 +73,11 @@ def compute_segment_cache_key(
             "brightness": seg.brightness,
             "zoom_start": seg.zoom_start,
             "zoom_end": seg.zoom_end,
+            "zoom_ease": seg.zoom_ease,
+            "zoom_anchor_x": seg.zoom_anchor_x,
+            "zoom_anchor_y": seg.zoom_anchor_y,
+            "speed_ramp": seg.speed_ramp,
+            "speed_ramp_strength": seg.speed_ramp_strength,
             "stabilize": seg.stabilize,
             "stabilize_smoothing": seg.stabilize_smoothing,
             "video_override": seg.video_override,

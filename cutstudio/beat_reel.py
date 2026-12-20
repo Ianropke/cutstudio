@@ -1,0 +1,502 @@
+"""CutStudio Beat-Synced Reel Builder (beat_map.json v1.0 -> handle-aware Timeline + Dual Export)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import shutil
+from pathlib import Path
+from typing import Any
+
+from cutstudio.beats import snap_to_nearest_beat
+from cutstudio.project_store import ProjectStore, safe_subpath, slugify
+from cutstudio.qa import validate_timeline_qa
+from cutstudio.renderer import probe_media_streams, render_timeline
+from cutstudio.schema import (
+    AudioClip,
+    ClipEntry,
+    Marker,
+    Timeline,
+    VideoSegment,
+    aspect_dimensions,
+    quantize_to_fps,
+)
+from cutstudio.studio_fabric import validate_fps
+
+_SUPPORTED_TRANSITIONS = {
+    "cut", "whip_left", "whip_right", "dip_cream", "dissolve",
+    "flash_white", "dip_black", "zoom_in", "smooth_left", "smooth_right", "hblur",
+}
+
+
+def load_beat_map(beat_map_or_path: dict[str, Any] | str | Path) -> dict[str, Any]:
+    """Indlæs og validér et beat_map.json v1.0 objekt."""
+    if isinstance(beat_map_or_path, dict):
+        data = dict(beat_map_or_path)
+    else:
+        p = Path(beat_map_or_path)
+        if not p.exists():
+            raise FileNotFoundError(f"beat_map.json ikke fundet: {p}")
+        data = json.loads(p.read_text(encoding="utf-8"))
+
+    for req in ("beats_sec", "segments", "duration_sec"):
+        if req not in data:
+            raise ValueError(f"Ugyldigt beat_map.json: mangler feltet '{req}'.")
+    if not data["segments"]:
+        raise ValueError("Ugyldigt beat_map.json: 'segments' er tom.")
+    return data
+
+
+def snap_timeline_to_beats(
+    timeline: Timeline,
+    beats_sec: list[float],
+    max_shift_sec: float = 0.25,
+) -> Timeline:
+    """Snappér V1-segmenters slut-klippepunkter til nærmeste kvantiserede beat inden for kildegrænser."""
+    if not beats_sec or not timeline.v1_segments:
+        return timeline
+    fps = timeline.fps
+    data = timeline.model_dump()
+    segs = data["v1_segments"]
+    cursor = 0.0
+    prev_dur = 0.0
+    for idx, seg in enumerate(segs):
+        dur = quantize_to_fps((seg["out_sec"] - seg["in_sec"]) / max(0.05, seg["speed"]), fps)
+        ov = 0.0
+        if idx > 0 and seg["transition_in"] != "cut":
+            ov = quantize_to_fps(min(seg["transition_duration_sec"], prev_dur * 0.4, dur * 0.4), fps)
+        start = quantize_to_fps(max(0.0, cursor - ov), fps)
+        raw_end = quantize_to_fps(start + dur, fps)
+        snapped_end = snap_to_nearest_beat(raw_end, beats_sec, max_shift_sec=max_shift_sec)
+        snapped_end = quantize_to_fps(snapped_end, fps)
+        if idx < len(segs) - 1 and snapped_end > start + max(0.25, 4.0 / fps):
+            new_tl_dur = snapped_end - start
+            seg["out_sec"] = round(seg["in_sec"] + new_tl_dur * seg["speed"], 4)
+            end = snapped_end
+        else:
+            end = raw_end
+        cursor = end
+        prev_dur = quantize_to_fps(end - start, fps)
+    return Timeline.model_validate(data)
+
+
+def _parse_fps_str(r_frame_rate: str | None, fallback: float = 30.0) -> float:
+    if not r_frame_rate:
+        return fallback
+    if "/" in r_frame_rate:
+        num, den = r_frame_rate.split("/", 1)
+        try:
+            d = float(den)
+            return float(num) / d if d else fallback
+        except ValueError:
+            return fallback
+    try:
+        return float(r_frame_rate)
+    except ValueError:
+        return fallback
+
+
+def plan_reel_segments(
+    beat_map: dict[str, Any],
+    clip_entries: list[dict[str, Any]],
+    *,
+    fps: int = 30,
+    default_handle_pre_sec: float = 0.25,
+    layout_mode: str = "fill",
+    clip_order: list[str] | None = None,
+) -> list[VideoSegment]:
+    """Omsæt beat_map.segments til beat-låste VideoSegmenter med handle-forbrug og nul akkumuleret xfade-drift."""
+    if not clip_entries:
+        raise ValueError("Ingen klip angivet til plan_reel_segments.")
+
+    by_id = {c["clip_id"]: c for c in clip_entries}
+    ordered_clips = (
+        [by_id[cid] for cid in clip_order if cid in by_id]
+        if clip_order
+        else list(clip_entries)
+    )
+    if not ordered_clips:
+        ordered_clips = list(clip_entries)
+
+    bsegs = list(beat_map["segments"])
+    v1_segments: list[VideoSegment] = []
+    prev_dur = 0.0
+
+    for idx, bseg in enumerate(bsegs):
+        entry = ordered_clips[idx % len(ordered_clips)]
+        clip_id = str(entry["clip_id"])
+        clip_dur = float(entry.get("duration_sec") or 0.0)
+        is_image = entry.get("media_type") == "image"
+        pre_h = float(entry.get("handle_pre_sec", default_handle_pre_sec))
+
+        t_start = quantize_to_fps(float(bseg.get("start_sec", 0.0)), fps)
+        t_end = quantize_to_fps(float(bseg.get("end_sec", t_start + 1.0)), fps)
+        active_dur = quantize_to_fps(max(4.0 / fps, t_end - t_start), fps)
+
+        tier = str(bseg.get("energy_tier") or "rising")
+        sec_lbl = str(bseg.get("section_label") or "buildup")
+        is_lm = bool(bseg.get("is_sync_landmark", False))
+
+        raw_trans = str(bseg.get("recommended_transition") or "cut")
+        trans_in = raw_trans if raw_trans in _SUPPORTED_TRANSITIONS else "cut"
+        if idx == 0 or is_lm:
+            trans_in = "cut"
+
+        # Energistyret transition-varighed & eksakt drift-kompensation mod xfade-overlap
+        if trans_in != "cut":
+            req_ov = 0.30 if tier == "low" else (0.18 if tier == "rising" else 0.12)
+            max_ov = min(req_ov, prev_dur * 0.4, active_dur * 0.4)
+            eff_ov = quantize_to_fps(max(0.0, max_ov), fps)
+            if eff_ov < 0.06:
+                trans_in = "cut"
+                eff_ov = 0.0
+        else:
+            eff_ov = 0.0
+
+        target_tl_dur = quantize_to_fps(active_dur + eff_ov, fps)
+
+        if is_image:
+            in_sec = 0.0
+            out_sec = round(target_tl_dur, 4)
+        else:
+            # Brug handle_pre_sec til xfade-headroom når muligt, ellers træk fra post-handle
+            if eff_ov > 0.0 and pre_h >= eff_ov:
+                in_sec = round(pre_h - eff_ov, 4)
+            else:
+                in_sec = round(max(0.0, min(pre_h, max(0.0, clip_dur - target_tl_dur))), 4)
+            out_sec = round(in_sec + target_tl_dur, 4)
+            if out_sec > clip_dur:
+                # Klem først ved at flytte in_sec fremad (forbrug pre-handle), dernæst drop evt. xfade
+                shift = out_sec - clip_dur
+                if in_sec >= shift:
+                    in_sec = round(in_sec - shift, 4)
+                    out_sec = round(in_sec + target_tl_dur, 4)
+                else:
+                    in_sec = 0.0
+                    trans_in = "cut"
+                    eff_ov = 0.0
+                    target_tl_dur = quantize_to_fps(min(active_dur, clip_dur), fps)
+                    out_sec = round(min(clip_dur, target_tl_dur), 4)
+            if out_sec <= in_sec:
+                in_sec = 0.0
+                out_sec = round(max(0.05, clip_dur), 4)
+
+        # Energistyret zoom og speed ramp
+        if is_lm:
+            z0, z1, z_ease, ramp, ramp_str = 1.0, 1.18, "punch_in", "none", 0.0
+        elif tier == "peak":
+            z0 = float(bseg.get("recommended_zoom_start", 1.0 if idx % 2 == 0 else 1.18))
+            z1 = float(bseg.get("recommended_zoom_end", 1.22 if idx % 2 == 0 else 1.0))
+            z_ease = str(bseg.get("recommended_zoom_ease") or ("punch_in" if idx % 2 == 0 else "punch_out"))
+            ramp = str(bseg.get("recommended_speed_ramp") or ("ramp_in" if idx % 2 == 0 else "pulse_dip"))
+            ramp_str = 0.50 if (not is_image and clip_dur - (out_sec - in_sec) >= 0.40) else 0.35
+        elif tier == "rising":
+            z0 = float(bseg.get("recommended_zoom_start", 1.0))
+            z1 = float(bseg.get("recommended_zoom_end", 1.14))
+            z_ease = str(bseg.get("recommended_zoom_ease") or "ease_out")
+            ramp = str(bseg.get("recommended_speed_ramp") or "ramp_out")
+            ramp_str = 0.35
+        else:
+            z0 = float(bseg.get("recommended_zoom_start", 1.0))
+            z1 = float(bseg.get("recommended_zoom_end", 1.07))
+            z_ease = str(bseg.get("recommended_zoom_ease") or "ease_in_out")
+            ramp = "none"
+            ramp_str = 0.0
+
+        if is_image:
+            ramp = "none"
+            ramp_str = 0.0
+
+        seg_note = f"{sec_lbl} ({tier})" + (" · IG Sync Landmark" if is_lm else "")
+        seg = VideoSegment(
+            id=f"rseg_{idx + 1:02d}",
+            clip_id=clip_id,
+            scene=sec_lbl,
+            in_sec=round(in_sec, 4),
+            out_sec=round(out_sec, 4),
+            speed=1.0,
+            layout_mode=layout_mode,  # type: ignore[arg-type]
+            zoom_start=max(1.0, min(2.0, z0)),
+            zoom_end=max(1.0, min(2.0, z1)),
+            zoom_ease=z_ease,  # type: ignore[arg-type]
+            speed_ramp=ramp,  # type: ignore[arg-type]
+            speed_ramp_strength=max(0.0, min(0.85, ramp_str)),
+            use_source_audio=False,
+            transition_in=trans_in,  # type: ignore[arg-type]
+            transition_duration_sec=max(0.06, round(eff_ov if eff_ov > 0 else 0.24, 4)),
+            note=seg_note,
+        )
+        v1_segments.append(seg)
+        prev_dur = quantize_to_fps(seg.timeline_duration_sec, fps)
+
+    return v1_segments
+
+
+def _ingest_cel_manifest(
+    store: ProjectStore,
+    project_id: str,
+    root: Path,
+    manifest_path: Path,
+) -> list[dict[str, Any]]:
+    if not manifest_path.exists():
+        raise FileNotFoundError(f"cel_clips_manifest.json ikke fundet: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    clips_dir = safe_subpath(root, "processed", "cel_clips")
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    store.assert_writable(project_id, clips_dir, is_edit=False)
+
+    idx = store.load_index(project_id)
+    by_id = {c.clip_id: c for c in idx.clips}
+    entries_meta: list[dict[str, Any]] = []
+
+    for i, cmeta in enumerate(manifest.get("clips") or []):
+        raw_mp4 = cmeta.get("mp4_path")
+        if not raw_mp4:
+            continue
+        src = Path(raw_mp4)
+        if not src.exists():
+            raise FileNotFoundError(f"CelStudio klip mangler: {src}")
+        clip_id = slugify(f"cel_{manifest.get('film_id', 'reel')}_{i + 1:02d}")
+        dst = clips_dir / f"{clip_id}.mp4"
+        if src.resolve() != dst.resolve():
+            shutil.copy2(src, dst)
+        info = probe_media_streams(dst)
+        w = int(info.get("width") or cmeta.get("width") or 1080)
+        h = int(info.get("height") or cmeta.get("height") or 1920)
+        fps_v = _parse_fps_str(info.get("r_frame_rate"), float(cmeta.get("fps") or 30.0))
+        dur = float(info.get("duration_sec") or ((cmeta.get("total_duration_ms") or 2000) / 1000.0))
+        orient = "vertical" if h > w else ("square" if h == w else "horizontal")
+        rel_src = dst.relative_to(root).as_posix()
+
+        by_id[clip_id] = ClipEntry(
+            clip_id=clip_id,
+            media_type="video",
+            source_path=rel_src,
+            proxy_path=rel_src,
+            duration_sec=max(0.1, dur),
+            width=w,
+            height=h,
+            display_width=w,
+            display_height=h,
+            orientation=orient,
+            fps=round(fps_v, 3),
+            avg_fps=round(fps_v, 3),
+            codec_name=info.get("codec_name"),
+            has_audio=bool(info.get("audio_streams", 0) > 0),
+        )
+        entries_meta.append({
+            "clip_id": clip_id,
+            "media_type": "video",
+            "duration_sec": max(0.1, dur),
+            "handle_pre_sec": float(cmeta.get("handle_pre_ms", 250)) / 1000.0,
+            "handle_post_sec": float(cmeta.get("handle_post_ms", 500)) / 1000.0,
+            "active_duration_sec": float(cmeta.get("active_duration_ms", 2000)) / 1000.0,
+            "energy_tier": cmeta.get("energy_tier"),
+        })
+
+    idx.clips = list(by_id.values())
+    idx.generated_at = dt.datetime.now(dt.timezone.utc).isoformat()
+    store.save_index(project_id, idx)
+    return entries_meta
+
+
+def build_beat_synced_timeline(
+    store: ProjectStore,
+    project_id: str,
+    timeline_id: str,
+    *,
+    beat_map: dict[str, Any] | None = None,
+    beat_map_path: str | Path | None = None,
+    cel_manifest_path: str | Path | None = None,
+    clip_ids: list[str] | None = None,
+    audio_path: str | Path | None = None,
+    fps: int = 30,
+    aspect: str = "9:16",
+    layout_mode: str = "fill",
+    handle_pre_sec: float = 0.25,
+    auto_ingest_cel_clips: bool = True,
+) -> dict[str, Any]:
+    """Byg og gem en beat-synced CutStudio 9:16 tidslinje med markers, guide-track og QA-rapport."""
+    pid = slugify(project_id)
+    tid = slugify(timeline_id)
+    root = store.resolve_project_root(pid)
+    fps_val = validate_fps(fps, default=30)
+
+    if beat_map is not None:
+        bmap = load_beat_map(beat_map)
+    elif beat_map_path is not None:
+        bp = Path(beat_map_path)
+        if not bp.is_absolute():
+            bp = root / bp
+        bmap = load_beat_map(bp)
+    else:
+        raise ValueError("Angiv enten beat_map eller beat_map_path.")
+
+    clip_entries: list[dict[str, Any]] = []
+    if cel_manifest_path is not None and auto_ingest_cel_clips:
+        mp = Path(cel_manifest_path)
+        if not mp.is_absolute():
+            mp = root / mp
+        clip_entries = _ingest_cel_manifest(store, pid, root, mp)
+    else:
+        idx = store.load_index(pid)
+        cmap = idx.by_id()
+        target_ids = list(clip_ids) if clip_ids else [c.clip_id for c in idx.clips]
+        for cid in target_ids:
+            c = cmap.get(cid)
+            if c is None:
+                raise KeyError(f"Ukendt clip_id '{cid}' i projekt '{pid}'.")
+            clip_entries.append({
+                "clip_id": c.clip_id,
+                "media_type": c.media_type,
+                "duration_sec": c.duration_sec,
+                "handle_pre_sec": handle_pre_sec if c.media_type == "video" else 0.0,
+            })
+
+    if not clip_entries:
+        raise ValueError("Ingen klip fundet til beat-synced tidslinje.")
+
+    v1_segments = plan_reel_segments(
+        bmap,
+        clip_entries,
+        fps=fps_val,
+        default_handle_pre_sec=handle_pre_sec,
+        layout_mode=layout_mode,
+        clip_order=clip_ids if (cel_manifest_path is None and clip_ids) else None,
+    )
+
+    # Markers: downbeats, section transitions og Instagram sync landmark
+    markers: list[Marker] = []
+    for i, db in enumerate(bmap.get("downbeats_sec") or []):
+        markers.append(Marker(id=f"beat_{i + 1:02d}", time_sec=round(float(db), 3), label=f"Bar {i + 1}", kind="beat", color="#00B4D8"))
+    for i, sec in enumerate(bmap.get("sections") or []):
+        markers.append(Marker(
+            id=f"sec_{i + 1:02d}",
+            time_sec=round(float(sec["start_sec"]), 3),
+            label=f"{sec['label']} ({sec['energy_tier']})",
+            kind="chapter",
+            color="#E85D75",
+        ))
+    sync_guide = bmap.get("instagram_sync_guide") or {}
+    lm_sec = float(sync_guide.get("first_sync_landmark_sec", 0.0))
+    if lm_sec > 0.0:
+        markers.append(Marker(id="ig_sync_landmark", time_sec=round(lm_sec, 3), label="IG Sync Landmark", kind="review", color="#FFD166"))
+
+    # guide-track på A3
+    a3_music: list[AudioClip] = []
+    eff_audio_src: str | None = None
+    in_audio_sec = 0.0
+    if audio_path is not None:
+        eff_audio_src = str(audio_path)
+        in_audio_sec = float(bmap.get("original_start_sec", 0.0)) if str(audio_path) == str(bmap.get("source_audio_path")) else 0.0
+    elif bmap.get("excerpt_audio_path") and Path(bmap["excerpt_audio_path"]).exists():
+        eff_audio_src = str(bmap["excerpt_audio_path"])
+        in_audio_sec = 0.0
+    elif bmap.get("source_audio_path") and Path(bmap["source_audio_path"]).exists():
+        eff_audio_src = str(bmap["source_audio_path"])
+        in_audio_sec = float(bmap.get("original_start_sec", 0.0))
+
+    w, h = aspect_dimensions(aspect)
+    tl_tmp = Timeline(
+        name=tid,
+        version="v01",
+        description=f"Beat-synced Instagram Reel ({bmap.get('bpm')} BPM)",
+        fps=float(fps_val),
+        aspect_ratio=aspect,  # type: ignore[arg-type]
+        width=w,
+        height=h,
+        v1_segments=v1_segments,
+        markers=markers,
+        audio_start_offset_ms=0,
+        mute_music_track_on_export=False,
+    )
+    total_dur = tl_tmp.total_duration_sec
+
+    if eff_audio_src:
+        a3_music.append(AudioClip(
+            id="guide_music",
+            source_path=eff_audio_src,
+            timeline_start_sec=0.0,
+            in_sec=round(max(0.0, in_audio_sec), 4),
+            out_sec=round(max(0.0, in_audio_sec) + total_dur, 4),
+            gain_db=0.0,
+            fade_in_sec=0.0,
+            fade_out_sec=0.12,
+            note="Guide-track til beat-sync QA (fjernes i instagram_lydloes.mp4)",
+        ))
+
+    tl = tl_tmp.model_copy(update={"a3_music": a3_music})
+    store.save_timeline(pid, tid, tl)
+    idx_final = store.load_index(pid)
+    qa = validate_timeline_qa(tl, idx_final, root, timeline_id=tid, check_music_silence=False)
+    layout = tl.computed_v1_layout()
+
+    return {
+        "ok": True,
+        "projectId": pid,
+        "timelineId": tid,
+        "aspect": aspect,
+        "width": w,
+        "height": h,
+        "fps": fps_val,
+        "bpm": bmap.get("bpm"),
+        "segmentCount": len(v1_segments),
+        "totalDurationSec": round(total_dur, 4),
+        "cutTimesSec": [round(it["timeline_start"], 4) for it in layout[1:]],
+        "instagramSyncGuide": sync_guide,
+        "qa": qa.model_dump(),
+    }
+
+
+def export_dual_reel(
+    store: ProjectStore,
+    project_id: str,
+    timeline_id: str,
+    *,
+    out_dir: Path | None = None,
+    preview_name: str = "preview_med_lyd.mp4",
+    silent_name: str = "instagram_lydloes.mp4",
+    use_originals: bool = True,
+    use_cache: bool = True,
+    workers: int = 2,
+    beat_map: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Eksportér altid både preview_med_lyd.mp4 (guide-track) og instagram_lydloes.mp4 (-c:v copy -an)."""
+    pid = slugify(project_id)
+    tid = slugify(timeline_id)
+    root = store.resolve_project_root(pid)
+    tl = store.load_timeline(pid, tid)
+    idx = store.load_index(pid)
+
+    base_out = Path(out_dir) if out_dir else safe_subpath(root, "exports", tid)
+    if not base_out.is_absolute():
+        base_out = safe_subpath(root, str(base_out))
+    base_out.mkdir(parents=True, exist_ok=True)
+    preview_mp4 = base_out / preview_name
+    silent_mp4 = base_out / silent_name
+    store.assert_writable(pid, preview_mp4, is_edit=False)
+    store.assert_writable(pid, silent_mp4, is_edit=False)
+
+    res = render_timeline(
+        tl,
+        idx,
+        root,
+        preview_mp4,
+        use_originals=use_originals,
+        use_cache=use_cache,
+        workers=workers,
+        dual_export=True,
+        silent_out_mp4=silent_mp4,
+    )
+    if beat_map and beat_map.get("instagram_sync_guide"):
+        res.instagram_sync_guide = beat_map["instagram_sync_guide"]
+
+    return {
+        "ok": True,
+        "preview_mp4": str(preview_mp4),
+        "silent_mp4": str(silent_mp4),
+        "preview_streams": probe_media_streams(preview_mp4),
+        "silent_streams": probe_media_streams(silent_mp4),
+        "render": res.model_dump(),
+        "instagram_sync_guide": res.instagram_sync_guide,
+    }

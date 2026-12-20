@@ -43,6 +43,33 @@ EDIT_PRESETS: dict[str, dict] = {
         "speed": 0.25,
         "optical_flow": True,
     },
+    "reel_slow_build": {
+        "layout_mode": "fill",
+        "transition_in": "dissolve",
+        "transition_duration_sec": 0.35,
+        "zoom_start": 1.0,
+        "zoom_end": 1.08,
+        "zoom_ease": "ease_in_out",
+        "speed_ramp": "none",
+    },
+    "reel_punch_in": {
+        "layout_mode": "fill",
+        "transition_in": "cut",
+        "zoom_start": 1.0,
+        "zoom_end": 1.20,
+        "zoom_ease": "punch_in",
+        "speed_ramp": "none",
+    },
+    "reel_beat_drop": {
+        "layout_mode": "fill",
+        "transition_in": "flash_white",
+        "transition_duration_sec": 0.14,
+        "zoom_start": 1.0,
+        "zoom_end": 1.24,
+        "zoom_ease": "punch_in",
+        "speed_ramp": "ramp_in",
+        "speed_ramp_strength": 0.55,
+    },
 }
 
 

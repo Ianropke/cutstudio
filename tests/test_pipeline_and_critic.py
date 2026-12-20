@@ -258,5 +258,5 @@ def test_mcp_pipeline_and_critic_actions(tmp_path: Path, monkeypatch) -> None:
                                  "backend": "heuristic", "minScore": 7.0})
     assert crit["source"] == "heuristic_fallback"
     tools = {t["name"]: t for t in mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})["result"]["tools"]}
-    assert len(tools) == 36
+    assert len(tools) == 39
     assert "minScore" in tools["narrative_qa"]["inputSchema"]["properties"]
