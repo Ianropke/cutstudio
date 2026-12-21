@@ -141,6 +141,15 @@ class StutterEvent(BaseModel):
     repeats: int = Field(default=3, ge=2, le=8)
 
 
+class FrameEchoConfig(BaseModel):
+    """Temporal step-printing / frame-echo ring-buffer (Wong Kar-wai effekt, 8 GB RAM-sikker maks. 6 frames)."""
+
+    frames: int = Field(default=4, ge=2, le=6)
+    decay: float = Field(default=0.65, gt=0.05, lt=0.98)
+    blend_mode: Literal["alpha", "screen", "lighten"] = "screen"
+    step_frames: int = Field(default=1, ge=1, le=4)
+
+
 class VideoSegment(BaseModel):
     """Et klip på hovedbilledsporet V1 (med valgfri tilknyttet reallyd på A2)."""
 
@@ -169,6 +178,7 @@ class VideoSegment(BaseModel):
     speed_ramp_strength: float = Field(default=0.5, ge=0.0, le=0.85)
     stutter_events: list[StutterEvent] = Field(default_factory=list)
     output_stepped_fps: float | None = Field(default=None, gt=0.0, le=30.0)
+    frame_echo: FrameEchoConfig | None = None
     stabilize: bool | None = None
     stabilize_smoothing: int = Field(default=16, ge=1, le=60)
     video_override: str | None = None

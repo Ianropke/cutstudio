@@ -16,6 +16,7 @@ from cutstudio.renderer import probe_media_streams, render_timeline
 from cutstudio.schema import (
     AudioClip,
     ClipEntry,
+    FrameEchoConfig,
     Marker,
     StutterEvent,
     Timeline,
@@ -235,6 +236,17 @@ def plan_reel_segments(
                 repeats=max(2, min(8, int(st_cfg.get("repeats", 3)))),
             ))
         out_stepped = float(cut_fx["output_stepped_fps"]) if cut_fx.get("output_stepped_fps") else None
+        fe_raw = cut_fx.get("frame_echo")
+        frame_echo_obj = (
+            FrameEchoConfig(
+                frames=max(2, min(6, int(fe_raw.get("frames", 4)))),
+                decay=max(0.1, min(0.95, float(fe_raw.get("decay", 0.65)))),
+                blend_mode=str(fe_raw.get("blend_mode", fe_raw.get("blendMode", "screen"))).lower(),  # type: ignore[arg-type]
+                step_frames=max(1, min(4, int(fe_raw.get("step_frames", fe_raw.get("stepFrames", 1))))),
+            )
+            if isinstance(fe_raw, dict)
+            else None
+        )
 
         seg_note = str(bseg.get("note") or (f"{sec_lbl} ({tier})" + (" · IG Sync Landmark" if is_lm else "")))
         seg = VideoSegment(
@@ -254,6 +266,7 @@ def plan_reel_segments(
             speed_ramp_strength=max(0.0, min(0.85, ramp_str)),
             stutter_events=stutter_objs,
             output_stepped_fps=out_stepped,
+            frame_echo=frame_echo_obj,
             use_source_audio=False,
             transition_in=trans_in,  # type: ignore[arg-type]
             transition_duration_sec=max(0.06, round(eff_ov if eff_ov > 0 else 0.24, 4)),

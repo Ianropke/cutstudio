@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import concurrent.futures
 import json
 import subprocess
@@ -121,6 +122,14 @@ def _render_subpixel_zoom_pipe(
     stepped_fps = getattr(seg, "output_stepped_fps", None)
     step_hold = max(1, int(round(fps / float(stepped_fps)))) if (stepped_fps and float(stepped_fps) < fps - 0.5) else 1
 
+    # Optional bounded temporal frame-echo ring buffer (N=2..6 frames, 8 GB RAM-safe)
+    echo_cfg = getattr(seg, "frame_echo", None)
+    echo_n = max(2, min(6, int(echo_cfg.frames))) if echo_cfg is not None else 0
+    echo_decay = max(0.05, min(0.95, float(echo_cfg.decay))) if echo_cfg is not None else 0.65
+    echo_mode = str(echo_cfg.blend_mode).lower() if echo_cfg is not None else "screen"
+    echo_step = max(1, min(4, int(echo_cfg.step_frames))) if echo_cfg is not None else 1
+    echo_ring: collections.deque[np.ndarray] = collections.deque(maxlen=max(1, echo_n * echo_step))
+
     dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     assert dec.stdout is not None and enc.stdin is not None
@@ -157,23 +166,55 @@ def _render_subpixel_zoom_pipe(
                     held_raw = out_buf
                 out_buf = held_raw
 
-            if not has_zoom:
-                enc.stdin.write(out_buf)
-                continue
+            # Apply sub-pixel zoom BEFORE temporal echo so zoom motion itself gets silky Wong Kar-wai trails
+            if has_zoom:
+                u = i / float(denom)
+                e = _eval_zoom_ease(seg.zoom_ease, u)
+                z = z0 * (ratio ** e)
+                if abs(z - 1.0) > 1e-5:
+                    cw = width / z
+                    ch = height / z
+                    x0 = (width - cw) * ax
+                    y0 = (height - ch) * ay
+                    im = Image.frombytes("RGB", (width, height), out_buf)
+                    zoomed = im.resize((width, height), resample=Image.Resampling.BILINEAR, box=(x0, y0, x0 + cw, y0 + ch))
+                    out_buf = zoomed.tobytes()
 
-            u = i / float(denom)
-            e = _eval_zoom_ease(seg.zoom_ease, u)
-            z = z0 * (ratio ** e)
-            if abs(z - 1.0) <= 1e-5:
-                enc.stdin.write(out_buf)
-            else:
-                cw = width / z
-                ch = height / z
-                x0 = (width - cw) * ax
-                y0 = (height - ch) * ay
-                im = Image.frombytes("RGB", (width, height), out_buf)
-                zoomed = im.resize((width, height), resample=Image.Resampling.BILINEAR, box=(x0, y0, x0 + cw, y0 + ch))
-                enc.stdin.write(zoomed.tobytes())
+            # Optional temporal frame-echo / step-printing blend over bounded ring buffer
+            if echo_n >= 2:
+                cur_arr = np.frombuffer(out_buf, dtype=np.uint8).reshape((height, width, 3)).astype(np.float32)
+                if echo_ring:
+                    # Pick every `echo_step`-th historical frame backwards up to `echo_n - 1` ghosts
+                    ring_list = list(echo_ring)
+                    ghosts: list[np.ndarray] = []
+                    idx_back = len(ring_list) - echo_step
+                    while idx_back >= 0 and len(ghosts) < (echo_n - 1):
+                        ghosts.append(ring_list[idx_back])
+                        idx_back -= echo_step
+                    if ghosts:
+                        if echo_mode == "alpha":
+                            acc = cur_arr.copy()
+                            w_sum = 1.0
+                            for k_g, g_arr in enumerate(ghosts, start=1):
+                                wk = echo_decay ** k_g
+                                acc += g_arr * wk
+                                w_sum += wk
+                            blended = acc / w_sum
+                        elif echo_mode == "lighten":
+                            blended = cur_arr.copy()
+                            for k_g, g_arr in enumerate(ghosts, start=1):
+                                blended = np.maximum(blended, g_arr * (echo_decay ** k_g))
+                        else:
+                            # "screen"
+                            b_norm = cur_arr / 255.0
+                            for k_g, g_arr in enumerate(ghosts, start=1):
+                                wk = (echo_decay ** k_g) * 0.72
+                                b_norm = 1.0 - (1.0 - b_norm) * (1.0 - (g_arr / 255.0) * wk)
+                            blended = b_norm * 255.0
+                        out_buf = np.clip(blended, 0, 255).astype(np.uint8).tobytes()
+                echo_ring.append(cur_arr)
+
+            enc.stdin.write(out_buf)
     finally:
         try:
             enc.stdin.close()
@@ -831,6 +872,7 @@ def _render_single_v1_segment(
         or abs(seg.zoom_end - 1.0) > 1e-3
         or bool(getattr(seg, "stutter_events", None))
         or bool(getattr(seg, "output_stepped_fps", None))
+        or bool(getattr(seg, "frame_echo", None))
     )
     vf_layout = build_video_filter(
         seg.layout_mode,
