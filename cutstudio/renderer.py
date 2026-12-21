@@ -37,6 +37,7 @@ XFADE_TRANSITION_MAP = {
     "dip_cream": "fadewhite",
     "dissolve": "fade",
     "flash_white": "fadewhite",
+    "flash_invert": "fade",
     "dip_black": "fadeblack",
     "zoom_in": "zoomin",
     "smooth_left": "smoothleft",
@@ -92,7 +93,7 @@ def _render_subpixel_zoom_pipe(
     fps: float,
     seg_out: Path,
 ) -> None:
-    """Sub-pixel floating-point eksponentiel zoom via 2-vejs FFmpeg rawvideo pipe (eliminerer FFmpeg zoompan integer-dirren)."""
+    """Frame-eksakt 2-vejs FFmpeg RGB24 pipe til sub-pixel eksponentiel zoom, beat-stutters og stepped FPS."""
     frame_bytes = width * height * 3
     enc_cmd = [
         get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
@@ -106,11 +107,26 @@ def _render_subpixel_zoom_pipe(
     ax = max(0.0, min(1.0, float(seg.zoom_anchor_x)))
     ay = max(0.0, min(1.0, float(seg.zoom_anchor_y)))
     denom = max(1, n_frames - 1)
+    has_zoom = abs(z0 - 1.0) > 1e-3 or abs(z1 - 1.0) > 1e-3
+
+    # Precompute stutter map: output frame index -> replay index inside captured stutter window
+    stutters = sorted(getattr(seg, "stutter_events", []) or [], key=lambda s: float(s.at_sec))
+    active_stutters: list[tuple[int, int, int]] = []
+    for st in stutters:
+        sf = max(0, min(n_frames - 1, int(round(float(st.at_sec) * fps))))
+        wf = max(1, min(12, int(st.window_frames)))
+        rp = max(2, min(8, int(st.repeats)))
+        active_stutters.append((sf, wf, rp))
+
+    stepped_fps = getattr(seg, "output_stepped_fps", None)
+    step_hold = max(1, int(round(fps / float(stepped_fps)))) if (stepped_fps and float(stepped_fps) < fps - 0.5) else 1
 
     dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     assert dec.stdout is not None and enc.stdin is not None
     last_raw: bytes | None = None
+    held_raw: bytes | None = None
+    stutter_bufs: dict[int, list[bytes]] = {}
     try:
         for i in range(n_frames):
             buf = dec.stdout.read(frame_bytes)
@@ -120,17 +136,42 @@ def _render_subpixel_zoom_pipe(
                 buf = last_raw
             else:
                 last_raw = buf
+
+            # Optional beat-stutter override (captures first `wf` frames and repeats `rp` times deterministically)
+            out_buf = buf
+            for s_idx, (sf, wf, rp) in enumerate(active_stutters):
+                end_f = sf + wf * rp
+                if sf <= i < end_f:
+                    rel = i - sf
+                    cap = stutter_bufs.setdefault(s_idx, [])
+                    if rel < wf:
+                        cap.append(buf)
+                        out_buf = buf
+                    elif cap:
+                        out_buf = cap[rel % len(cap)]
+                    break
+
+            # Optional output stepped FPS (e.g. 10 fps cadence inside 30 fps container)
+            if step_hold > 1:
+                if i % step_hold == 0 or held_raw is None:
+                    held_raw = out_buf
+                out_buf = held_raw
+
+            if not has_zoom:
+                enc.stdin.write(out_buf)
+                continue
+
             u = i / float(denom)
             e = _eval_zoom_ease(seg.zoom_ease, u)
             z = z0 * (ratio ** e)
             if abs(z - 1.0) <= 1e-5:
-                enc.stdin.write(buf)
+                enc.stdin.write(out_buf)
             else:
                 cw = width / z
                 ch = height / z
                 x0 = (width - cw) * ax
                 y0 = (height - ch) * ay
-                im = Image.frombytes("RGB", (width, height), buf)
+                im = Image.frombytes("RGB", (width, height), out_buf)
                 zoomed = im.resize((width, height), resample=Image.Resampling.BILINEAR, box=(x0, y0, x0 + cw, y0 + ch))
                 enc.stdin.write(zoomed.tobytes())
     finally:
@@ -147,7 +188,7 @@ def _render_subpixel_zoom_pipe(
     dec_rc = dec.wait()
     enc_rc = enc.wait()
     if dec_rc != 0 or enc_rc != 0:
-        raise RuntimeError(f"Sub-pixel zoom pipe fejlede (dec={dec_rc}, enc={enc_rc}): {dec_err[-200:]} {enc_err[-200:]}")
+        raise RuntimeError(f"Frame-pipe rendering fejlede (dec={dec_rc}, enc={enc_rc}): {dec_err[-200:]} {enc_err[-200:]}")
 
 
 def build_speed_ramp_pts_expr(seg: VideoSegment, src_dur: float, tl_dur: float, eff_speed: float) -> str:
@@ -591,6 +632,14 @@ def build_video_filter(
             f"scale={width}:{height}:force_original_aspect_ratio=increase,"
             f"crop={width}:{height},setsar=1{zoom_suffix}{look_suffix}"
         )
+    if layout_mode == "frame_4x3":
+        ap_w = (int(round(width * 0.90)) // 2) * 2
+        ap_h = (min(int(round(height * 0.72)), int(round(ap_w * 0.75))) // 2) * 2
+        return (
+            f"scale={ap_w}:{ap_h}:force_original_aspect_ratio=increase,"
+            f"crop={ap_w}:{ap_h}{look_suffix},"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color={ff_bg},setsar=1{zoom_suffix}"
+        )
     if layout_mode == "postcard":
         inner_w = int(round(width * 0.88)) // 2 * 2
         inner_h = int(round(height * 0.88)) // 2 * 2
@@ -669,32 +718,55 @@ def render_multipanel_segment(
         *[{"clip_id": p.clip_id, "in_sec": p.in_sec, "speed": p.speed, "crop": p.crop, "stabilize": p.stabilize, "smoothing": p.stabilize_smoothing} for p in seg.companion_panels],
     ]
     n_panels = len(panels)
-    margin_x = int(round(timeline.width * 0.04)) // 2 * 2
-    gap = 24
-    avail_w = timeline.width - 2 * margin_x - gap * (n_panels - 1)
-    panel_w = (avail_w // n_panels) // 2 * 2
-    panel_h = int(round(timeline.height * 0.86)) // 2 * 2
-    max_9_16_w = int(round(panel_h * 9 / 16)) // 2 * 2
-    if n_panels == 2:
-        panel_w = min(panel_w, int(round(panel_h * 0.72)) // 2 * 2)
-    else:
-        panel_w = min(panel_w, max_9_16_w)
+    W, H = timeline.width, timeline.height
+    lm = seg.layout_mode
+    gap = 14 if timeline.aspect_ratio == "9:16" else 24
 
-    total_row_w = n_panels * panel_w + (n_panels - 1) * gap
-    start_x = (timeline.width - total_row_w) // 2
-    top_y = (timeline.height - panel_h) // 2
+    # Compute exact (x, y, w, h) placement boxes supporting both 16:9 and 9:16 splits/grids
+    boxes: list[tuple[int, int, int, int]] = []
+    if lm == "split_2v" or (lm in ("diptych", "triptych") and timeline.aspect_ratio == "9:16"):
+        # Vertical stack (2 or 3 horizontal strips across 9:16)
+        ph = ((H - gap * (n_panels - 1)) // n_panels) // 2 * 2
+        pw = W // 2 * 2
+        for i in range(n_panels):
+            boxes.append((0, i * (ph + gap), pw, ph))
+    elif lm == "split_2h":
+        pw = ((W - gap) // 2) // 2 * 2
+        ph = H // 2 * 2
+        boxes = [(0, 0, pw, ph), (pw + gap, 0, pw, ph)]
+    elif lm == "grid_2x2":
+        pw = ((W - gap) // 2) // 2 * 2
+        ph = ((H - gap) // 2) // 2 * 2
+        coords = [(0, 0), (pw + gap, 0), (0, ph + gap), (pw + gap, ph + gap)]
+        boxes = [(cx, cy, pw, ph) for (cx, cy) in coords[:n_panels]]
+    else:
+        # Classic 16:9 diptych / triptych horizontal row
+        margin_x = int(round(W * 0.04)) // 2 * 2
+        avail_w = W - 2 * margin_x - gap * (n_panels - 1)
+        panel_w = (avail_w // n_panels) // 2 * 2
+        panel_h = int(round(H * 0.86)) // 2 * 2
+        max_9_16_w = int(round(panel_h * 9 / 16)) // 2 * 2
+        if n_panels == 2:
+            panel_w = min(panel_w, int(round(panel_h * 0.72)) // 2 * 2)
+        else:
+            panel_w = min(panel_w, max_9_16_w)
+        total_row_w = n_panels * panel_w + (n_panels - 1) * gap
+        start_x = (W - total_row_w) // 2
+        top_y = (H - panel_h) // 2
+        for i in range(n_panels):
+            boxes.append((start_x + i * (panel_w + gap), top_y, panel_w, panel_h))
 
     ff_bg = hex_to_ffmpeg_color(seg.bg_color)
     cmd: list[str] = [
         get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "lavfi", "-i", f"color=c={ff_bg}:s={timeline.width}x{timeline.height}:r={timeline.fps:.3f}:d={tl_dur:.4f}",
+        "-f", "lavfi", "-i", f"color=c={ff_bg}:s={W}x{H}:r={timeline.fps:.3f}:d={tl_dur:.4f}",
     ]
     filter_parts: list[str] = []
     cur_lbl = "[0:v]"
     can_stab = has_filter("vidstabdetect") and has_filter("vidstabtransform")
     look_suffix = f",{look_filter}" if look_filter else ""
 
-    for i, p in enumerate(panels):
+    for i, (p, (px, py, pw, ph)) in enumerate(zip(panels, boxes)):
         clip = clips_map[p["clip_id"]]
         mpath = source_media_path(clip, project_root, use_originals, has_crop=p["crop"] is not None)
         if clip.media_type == "image":
@@ -715,12 +787,11 @@ def render_multipanel_segment(
         p_lbl = f"[pan_{i}]"
         filter_parts.append(
             f"[{in_idx}:v]{c_prefix}{pts_expr}fps={timeline.fps:.3f},"
-            f"scale={panel_w}:{panel_h}:force_original_aspect_ratio=increase,"
-            f"crop={panel_w}:{panel_h},setsar=1{look_suffix}{p_lbl}"
+            f"scale={pw}:{ph}:force_original_aspect_ratio=increase,"
+            f"crop={pw}:{ph},setsar=1{look_suffix}{p_lbl}"
         )
-        px = start_x + i * (panel_w + gap)
         nxt_lbl = f"[ov_{i}]"
-        filter_parts.append(f"{cur_lbl}{p_lbl}overlay={px}:{top_y}:shortest=1{nxt_lbl}")
+        filter_parts.append(f"{cur_lbl}{p_lbl}overlay={px}:{py}:shortest=1{nxt_lbl}")
         cur_lbl = nxt_lbl
 
     filter_parts.append(f"{cur_lbl}format=yuv420p[vout]")
@@ -748,14 +819,19 @@ def _render_single_v1_segment(
     clip = clips_map[seg.clip_id]
     tl_dur = item["timeline_duration"]
 
-    if seg.layout_mode in ("diptych", "triptych") and seg.companion_panels and timeline.aspect_ratio == "16:9":
+    if seg.layout_mode in ("diptych", "triptych", "split_2h", "split_2v", "grid_2x2") and seg.companion_panels:
         render_multipanel_segment(
             seg, tl_dur, timeline, clips_map, project_root, use_originals, look_filter, work_dir, seg_out
         )
         return
 
     media_path = source_media_path(clip, project_root, use_originals, has_crop=(seg.crop is not None or seg.rotate_deg != 0))
-    use_subpixel_zoom = abs(seg.zoom_start - 1.0) > 1e-3 or abs(seg.zoom_end - 1.0) > 1e-3
+    use_subpixel_zoom = (
+        abs(seg.zoom_start - 1.0) > 1e-3
+        or abs(seg.zoom_end - 1.0) > 1e-3
+        or bool(getattr(seg, "stutter_events", None))
+        or bool(getattr(seg, "output_stepped_fps", None))
+    )
     vf_layout = build_video_filter(
         seg.layout_mode,
         timeline.width,
@@ -875,8 +951,19 @@ def merge_v1_segments(
         if seg.transition_in != "cut" and overlap > 0.0:
             xf_name = XFADE_TRANSITION_MAP.get(seg.transition_in, "slideleft")
             offset = float(item["timeline_start"])
+            post_fx = ""
+            if seg.transition_in in ("whip_left", "whip_right") and has_filter("avgblur"):
+                # Authentic directional horizontal motion blur across the whip-pan window
+                t0_w = max(0.0, offset)
+                t1_w = offset + overlap
+                post_fx = f",avgblur=sizeX=24:sizeY=1:enable='between(t,{t0_w:.4f},{t1_w:.4f})'"
+            elif seg.transition_in == "flash_invert" and has_filter("negate"):
+                # Crisp 1-2 frame negative strobe across cut boundary
+                t0_n = max(0.0, offset)
+                t1_n = offset + min(overlap, 2.0 / max(1.0, fps))
+                post_fx = f",negate=enable='between(t,{t0_n:.4f},{t1_n:.4f})'"
             filter_parts.append(
-                f"{cur_lbl}[s{i}]xfade=transition={xf_name}:duration={overlap:.4f}:offset={offset:.4f},settb=AVTB{nxt_lbl}"
+                f"{cur_lbl}[s{i}]xfade=transition={xf_name}:duration={overlap:.4f}:offset={offset:.4f}{post_fx},settb=AVTB{nxt_lbl}"
             )
         else:
             filter_parts.append(f"{cur_lbl}[s{i}]concat=n=2:v=1:a=0,settb=AVTB{nxt_lbl}")
@@ -1112,7 +1199,15 @@ def render_timeline(
             v_cur = v_next
             input_idx += 1
 
-        # Deterministiske post-grade HTML/SVG web overlays (EXACT BT.709 color matrix + alpha)
+        # Deterministiske post-grade HTML/SVG web overlays (EXACT BT.709 color matrix + alpha + valgfri beatContext)
+        tl_beat_map: dict | None = None
+        if getattr(timeline, "beat_map_path", None):
+            bm_p = resolve_project_path(project_root, str(timeline.beat_map_path))
+            if bm_p.exists():
+                try:
+                    tl_beat_map = json.loads(bm_p.read_text(encoding="utf-8"))
+                except Exception:
+                    tl_beat_map = None
         for o_idx, ov in enumerate(timeline.v2_overlays):
             ov_fps = int(round(timeline.fps))
             ov_res = render_web_overlay_sequence(
@@ -1126,6 +1221,8 @@ def render_timeline(
                 base_dirs=[project_root],
                 aspect=timeline.aspect_ratio,
                 require_non_empty=ov.require_non_empty,
+                beat_map=tl_beat_map,
+                timeline_offset_ms=ov.start_sec * 1000.0,
             )
             ov_dir = Path(ov_res["cacheDir"])
             cmd += ["-framerate", str(ov_fps), "-start_number", "0", "-i", str(ov_dir / "frame_%06d.png")]

@@ -123,7 +123,7 @@ class CropBox(BaseModel):
 
 
 class CompanionPanel(BaseModel):
-    """Sidepanel til diptykon/triptykon i 16:9."""
+    """Sidepanel til diptykon/triptykon/split/grid i 16:9 og 9:16."""
 
     clip_id: str
     in_sec: float = Field(default=0.0, ge=0.0)
@@ -131,6 +131,14 @@ class CompanionPanel(BaseModel):
     crop: CropBox | None = None
     stabilize: bool | None = None
     stabilize_smoothing: int = Field(default=16, ge=1, le=60)
+
+
+class StutterEvent(BaseModel):
+    """Rytmisk beat-stutter: gentager et kort frame-vindue N gange på et slag uden A/V-drift."""
+
+    at_sec: float = Field(ge=0.0)
+    window_frames: int = Field(default=3, ge=1, le=12)
+    repeats: int = Field(default=3, ge=2, le=8)
 
 
 class VideoSegment(BaseModel):
@@ -143,7 +151,10 @@ class VideoSegment(BaseModel):
     out_sec: float = Field(gt=0.0)
     speed: float = Field(default=1.0, gt=0.05, le=8.0)
     optical_flow: bool = False
-    layout_mode: Literal["fill", "postcard", "fit", "diptych", "triptych"] = "postcard"
+    layout_mode: Literal[
+        "fill", "postcard", "fit", "diptych", "triptych",
+        "split_2h", "split_2v", "grid_2x2", "frame_4x3",
+    ] = "postcard"
     bg_color: str = "#F4EFE6"
     crop: CropBox | None = None
     rotate_deg: Literal[0, 90, 180, 270] = 0
@@ -156,6 +167,8 @@ class VideoSegment(BaseModel):
     zoom_anchor_y: float = Field(default=0.5, ge=0.0, le=1.0)
     speed_ramp: Literal["none", "ramp_in", "ramp_out", "pulse_dip", "burst_mid"] = "none"
     speed_ramp_strength: float = Field(default=0.5, ge=0.0, le=0.85)
+    stutter_events: list[StutterEvent] = Field(default_factory=list)
+    output_stepped_fps: float | None = Field(default=None, gt=0.0, le=30.0)
     stabilize: bool | None = None
     stabilize_smoothing: int = Field(default=16, ge=1, le=60)
     video_override: str | None = None
@@ -170,7 +183,7 @@ class VideoSegment(BaseModel):
     audio_out_offset: float = 0.0
     transition_in: Literal[
         "cut", "whip_left", "whip_right", "dip_cream", "dissolve",
-        "flash_white", "dip_black", "zoom_in", "smooth_left", "smooth_right", "hblur",
+        "flash_white", "flash_invert", "dip_black", "zoom_in", "smooth_left", "smooth_right", "hblur",
     ] = "cut"
     transition_duration_sec: float = Field(default=0.24, ge=0.06, le=1.5)
     transition_note: str | None = None
@@ -296,6 +309,7 @@ class Timeline(BaseModel):
     audio_start_offset_ms: int = Field(default=0, ge=0)
     mute_music_track_on_export: bool = False
     planned_silent_tail_sec: float = Field(default=0.0, ge=0.0)
+    beat_map_path: str | None = None
 
     @field_validator("fps")
     @classmethod

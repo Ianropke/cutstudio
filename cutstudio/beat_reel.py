@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from cutstudio.beats import snap_to_nearest_beat
+from cutstudio.direction import validate_direction
 from cutstudio.project_store import ProjectStore, safe_subpath, slugify
 from cutstudio.qa import validate_timeline_qa
 from cutstudio.renderer import probe_media_streams, render_timeline
@@ -16,8 +17,10 @@ from cutstudio.schema import (
     AudioClip,
     ClipEntry,
     Marker,
+    StutterEvent,
     Timeline,
     VideoSegment,
+    WebOverlay,
     aspect_dimensions,
     quantize_to_fps,
 )
@@ -25,7 +28,7 @@ from cutstudio.studio_fabric import validate_fps
 
 _SUPPORTED_TRANSITIONS = {
     "cut", "whip_left", "whip_right", "dip_cream", "dissolve",
-    "flash_white", "dip_black", "zoom_in", "smooth_left", "smooth_right", "hblur",
+    "flash_white", "flash_invert", "dip_black", "zoom_in", "smooth_left", "smooth_right", "hblur",
 }
 
 
@@ -137,9 +140,9 @@ def plan_reel_segments(
         sec_lbl = str(bseg.get("section_label") or "buildup")
         is_lm = bool(bseg.get("is_sync_landmark", False))
 
-        raw_trans = str(bseg.get("recommended_transition") or "cut")
+        raw_trans = str((entry.get("cut_fx") or {}).get("transition_in") or bseg.get("recommended_transition") or "cut")
         trans_in = raw_trans if raw_trans in _SUPPORTED_TRANSITIONS else "cut"
-        if idx == 0 or is_lm:
+        if idx == 0 or (is_lm and not (entry.get("cut_fx") or {}).get("transition_in")):
             trans_in = "cut"
 
         # Energistyret transition-varighed & eksakt drift-kompensation mod xfade-overlap
@@ -213,6 +216,26 @@ def plan_reel_segments(
         z_ax = float(bseg.get("zoom_anchor_x", entry.get("zoom_anchor_x", 0.5)))
         z_ay = float(bseg.get("zoom_anchor_y", entry.get("zoom_anchor_y", 0.5)))
 
+        cut_fx = dict(entry.get("cut_fx") or {})
+        stutter_objs: list[StutterEvent] = []
+        seg_beats = [float(b) for b in (beat_map.get("beats_sec") or []) if t_start - 0.02 <= float(b) < t_end - 0.05]
+        for st_cfg in cut_fx.get("stutter_events") or []:
+            if not isinstance(st_cfg, dict):
+                continue
+            if st_cfg.get("at_sec") is not None:
+                at_s = max(0.0, float(st_cfg["at_sec"]))
+            elif st_cfg.get("at_beat_offset") is not None and seg_beats:
+                bi = max(0, min(len(seg_beats) - 1, int(st_cfg["at_beat_offset"])))
+                at_s = max(0.0, seg_beats[bi] - t_start + eff_ov)
+            else:
+                at_s = max(0.0, (target_tl_dur * 0.5))
+            stutter_objs.append(StutterEvent(
+                at_sec=round(at_s, 4),
+                window_frames=max(1, min(12, int(st_cfg.get("window_frames", 3)))),
+                repeats=max(2, min(8, int(st_cfg.get("repeats", 3)))),
+            ))
+        out_stepped = float(cut_fx["output_stepped_fps"]) if cut_fx.get("output_stepped_fps") else None
+
         seg_note = str(bseg.get("note") or (f"{sec_lbl} ({tier})" + (" · IG Sync Landmark" if is_lm else "")))
         seg = VideoSegment(
             id=f"rseg_{idx + 1:02d}",
@@ -221,7 +244,7 @@ def plan_reel_segments(
             in_sec=round(in_sec, 4),
             out_sec=round(out_sec, 4),
             speed=1.0,
-            layout_mode=layout_mode,  # type: ignore[arg-type]
+            layout_mode=str(cut_fx.get("layout_mode") or layout_mode),  # type: ignore[arg-type]
             zoom_start=max(1.0, min(2.0, z0)),
             zoom_end=max(1.0, min(2.0, z1)),
             zoom_ease=z_ease,  # type: ignore[arg-type]
@@ -229,6 +252,8 @@ def plan_reel_segments(
             zoom_anchor_y=max(0.0, min(1.0, z_ay)),
             speed_ramp=ramp,  # type: ignore[arg-type]
             speed_ramp_strength=max(0.0, min(0.85, ramp_str)),
+            stutter_events=stutter_objs,
+            output_stepped_fps=out_stepped,
             use_source_audio=False,
             transition_in=trans_in,  # type: ignore[arg-type]
             transition_duration_sec=max(0.06, round(eff_ov if eff_ov > 0 else 0.24, 4)),
@@ -300,6 +325,7 @@ def _ingest_cel_manifest(
             "handle_post_sec": float(cmeta.get("handle_post_ms", 500)) / 1000.0,
             "active_duration_sec": float(cmeta.get("active_duration_ms", 2000)) / 1000.0,
             "energy_tier": cmeta.get("energy_tier"),
+            "cut_fx": dict(cmeta.get("cut_fx") or {}),
         })
 
     idx.clips = list(by_id.values())
@@ -316,6 +342,8 @@ def build_beat_synced_timeline(
     beat_map: dict[str, Any] | None = None,
     beat_map_path: str | Path | None = None,
     cel_manifest_path: str | Path | None = None,
+    direction: dict[str, Any] | None = None,
+    direction_path: str | Path | None = None,
     clip_ids: list[str] | None = None,
     audio_path: str | Path | None = None,
     fps: int = 30,
@@ -404,6 +432,41 @@ def build_beat_synced_timeline(
         eff_audio_src = str(bmap["source_audio_path"])
         in_audio_sec = float(bmap.get("original_start_sec", 0.0))
 
+    dir_doc: dict[str, Any] | None = None
+    if direction is not None:
+        dir_doc = validate_direction(direction)
+    elif direction_path is not None:
+        dp = Path(direction_path)
+        if not dp.is_absolute():
+            dp = root / dp
+        dir_doc = validate_direction(dp)
+
+    v2_overlays: list[WebOverlay] = []
+    if dir_doc and dir_doc.get("global_overlays"):
+        for oi, gov in enumerate(dir_doc["global_overlays"]):
+            if not isinstance(gov, dict) or not gov.get("template"):
+                continue
+            v2_overlays.append(WebOverlay(
+                id=str(gov.get("id") or f"dir_ov_{oi + 1:02d}"),
+                start_sec=max(0.0, float(gov.get("start_sec", 0.0))),
+                duration_sec=max(0.1, float(gov.get("duration_sec", 2.0))),
+                template=str(gov["template"]),
+                props=dict(gov.get("props") or {}),
+                opacity=max(0.0, min(1.0, float(gov.get("opacity", 1.0)))),
+                role=str(gov.get("role") or "overlay"),
+                require_non_empty=bool(gov.get("require_non_empty", False)),
+            ))
+
+    saved_bm_rel: str | None = None
+    if beat_map_path is not None:
+        bp_abs = Path(beat_map_path)
+        if not bp_abs.is_absolute():
+            bp_abs = root / bp_abs
+        try:
+            saved_bm_rel = bp_abs.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            saved_bm_rel = str(bp_abs.resolve())
+
     w, h = aspect_dimensions(aspect)
     tl_tmp = Timeline(
         name=tid,
@@ -414,9 +477,11 @@ def build_beat_synced_timeline(
         width=w,
         height=h,
         v1_segments=v1_segments,
+        v2_overlays=v2_overlays,
         markers=markers,
         audio_start_offset_ms=0,
         mute_music_track_on_export=False,
+        beat_map_path=saved_bm_rel,
     )
     total_dur = tl_tmp.total_duration_sec
 
