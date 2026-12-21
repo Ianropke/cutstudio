@@ -51,7 +51,7 @@ def compute_segment_cache_key(
         panel_fps.append({"panel": p.model_dump(), "fp": p_fp})
 
     payload = {
-        "schema": "cutstudio_seg_v2",
+        "schema": "cutstudio_seg_v3_subpixel",
         "media_fp": media_fp,
         "lut_fp": lut_fp,
         "w": timeline.width,

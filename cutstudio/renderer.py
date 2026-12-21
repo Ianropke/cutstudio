@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from PIL import Image, ImageDraw, ImageFont
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from cutstudio.audio_mix import synth_sfx_wav
 from cutstudio.cache import SegmentCache, compute_segment_cache_key
@@ -67,6 +68,86 @@ def build_zoom_filter(seg: VideoSegment, tl_dur: float, width: int, height: int,
     x_expr = f"(iw-iw/zoom)*{seg.zoom_anchor_x:.4f}"
     y_expr = f"(ih-ih/zoom)*{seg.zoom_anchor_y:.4f}"
     return f"zoompan=z='{z_expr}':x='{x_expr}':y='{y_expr}':d=1:s={width}x{height}:fps={fps:.3f},setsar=1"
+
+
+def _eval_zoom_ease(ease: str, u: float) -> float:
+    u = max(0.0, min(1.0, float(u)))
+    if ease == "linear":
+        return u
+    if ease == "ease_in":
+        return u * u
+    if ease == "ease_out":
+        return 1.0 - (1.0 - u) * (1.0 - u)
+    if ease in ("punch_in", "punch_out"):
+        return 1.0 - ((1.0 - u) ** 4)
+    return 2.0 * u * u if u < 0.5 else 1.0 - 2.0 * ((1.0 - u) ** 2)
+
+
+def _render_subpixel_zoom_pipe(
+    dec_cmd: list[str],
+    seg: VideoSegment,
+    n_frames: int,
+    width: int,
+    height: int,
+    fps: float,
+    seg_out: Path,
+) -> None:
+    """Sub-pixel floating-point eksponentiel zoom via 2-vejs FFmpeg rawvideo pipe (eliminerer FFmpeg zoompan integer-dirren)."""
+    frame_bytes = width * height * 3
+    enc_cmd = [
+        get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", f"{fps:.3f}", "-i", "pipe:0",
+        "-an", "-frames:v", str(n_frames),
+        "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M", "-pix_fmt", "yuv420p", str(seg_out),
+    ]
+    z0 = max(1.0, float(seg.zoom_start))
+    z1 = max(1.0, float(seg.zoom_end))
+    ratio = z1 / max(0.01, z0)
+    ax = max(0.0, min(1.0, float(seg.zoom_anchor_x)))
+    ay = max(0.0, min(1.0, float(seg.zoom_anchor_y)))
+    denom = max(1, n_frames - 1)
+
+    dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert dec.stdout is not None and enc.stdin is not None
+    last_raw: bytes | None = None
+    try:
+        for i in range(n_frames):
+            buf = dec.stdout.read(frame_bytes)
+            if len(buf) < frame_bytes:
+                if last_raw is None:
+                    break
+                buf = last_raw
+            else:
+                last_raw = buf
+            u = i / float(denom)
+            e = _eval_zoom_ease(seg.zoom_ease, u)
+            z = z0 * (ratio ** e)
+            if abs(z - 1.0) <= 1e-5:
+                enc.stdin.write(buf)
+            else:
+                cw = width / z
+                ch = height / z
+                x0 = (width - cw) * ax
+                y0 = (height - ch) * ay
+                im = Image.frombytes("RGB", (width, height), buf)
+                zoomed = im.resize((width, height), resample=Image.Resampling.BILINEAR, box=(x0, y0, x0 + cw, y0 + ch))
+                enc.stdin.write(zoomed.tobytes())
+    finally:
+        try:
+            enc.stdin.close()
+        except Exception:
+            pass
+        try:
+            dec.stdout.close()
+        except Exception:
+            pass
+    dec_err = dec.stderr.read().decode("utf-8", "ignore") if dec.stderr else ""
+    enc_err = enc.stderr.read().decode("utf-8", "ignore") if enc.stderr else ""
+    dec_rc = dec.wait()
+    enc_rc = enc.wait()
+    if dec_rc != 0 or enc_rc != 0:
+        raise RuntimeError(f"Sub-pixel zoom pipe fejlede (dec={dec_rc}, enc={enc_rc}): {dec_err[-200:]} {enc_err[-200:]}")
 
 
 def build_speed_ramp_pts_expr(seg: VideoSegment, src_dur: float, tl_dur: float, eff_speed: float) -> str:
@@ -138,22 +219,222 @@ def remux_silent_mp4(src_mp4: Path, dst_mp4: Path) -> dict:
     return info
 
 
-def load_title_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    candidates = [
-        "/System/Library/Fonts/Supplemental/Futura.ttc",
-        "/System/Library/Fonts/Avenir Next.ttc",
-        "/System/Library/Fonts/Helvetica.ttc",
+def load_title_font(size: int, font_family: str = "futura_bold") -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    fam_map: dict[str, list[tuple[str, int]]] = {
+        "futura_bold": [
+            ("/System/Library/Fonts/Supplemental/Futura.ttc", 2),  # Futura Bold
+            ("/System/Library/Fonts/Supplemental/Futura.ttc", 0),  # Futura Medium
+            ("/System/Library/Fonts/Helvetica.ttc", 1),            # Helvetica Bold
+        ],
+        "futura_medium": [
+            ("/System/Library/Fonts/Supplemental/Futura.ttc", 0),  # Futura Medium
+            ("/System/Library/Fonts/Helvetica.ttc", 0),
+        ],
+        "helvetica_bold": [
+            ("/System/Library/Fonts/Helvetica.ttc", 1),            # Helvetica Bold
+            ("/System/Library/Fonts/HelveticaNeue.ttc", 1),
+            ("/System/Library/Fonts/Supplemental/Futura.ttc", 2),
+        ],
+        "baskerville_bold": [
+            ("/System/Library/Fonts/Supplemental/Baskerville.ttc", 1),  # Baskerville Bold
+            ("/System/Library/Fonts/Supplemental/Georgia Bold.ttf", 0),
+            ("/System/Library/Fonts/Supplemental/Futura.ttc", 2),
+        ],
+    }
+    candidates = fam_map.get(font_family, fam_map["futura_bold"]) + [
+        ("/System/Library/Fonts/Avenir Next.ttc", 0),
+        ("/System/Library/Fonts/Helvetica.ttc", 0),
     ]
-    for fp in candidates:
+    for fp, idx in candidates:
         if Path(fp).exists():
             try:
-                return ImageFont.truetype(fp, size=size)
+                return ImageFont.truetype(fp, size=size, index=idx)
             except Exception:
                 continue
     return ImageFont.load_default()
 
 
+def _parse_hex_rgb(color: str, fallback: tuple[int, int, int] = (242, 232, 207)) -> tuple[int, int, int]:
+    h = str(color or "").strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    if len(h) == 6:
+        try:
+            return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+        except ValueError:
+            pass
+    return fallback
+
+
+def _measure_tracked_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, tracking_px: float) -> tuple[float, float]:
+    if not text:
+        return 0.0, 0.0
+    total_w = 0.0
+    max_h = 0.0
+    for i, ch in enumerate(text):
+        bb = draw.textbbox((0, 0), ch, font=font)
+        cw = float(bb[2] - bb[0])
+        ch_h = float(bb[3] - bb[1])
+        # Use advance width for spaces
+        if ch == " ":
+            cw = max(cw, float(draw.textlength(" ", font=font)))
+        total_w += cw + (tracking_px if i < len(text) - 1 else 0.0)
+        max_h = max(max_h, ch_h)
+    return total_w, max_h
+
+
+def _draw_tracked_text(
+    draw: ImageDraw.ImageDraw,
+    center_x: float,
+    top_y: float,
+    text: str,
+    font: ImageFont.ImageFont,
+    tracking_px: float,
+    fill: tuple[int, int, int, int],
+) -> None:
+    if not text:
+        return
+    total_w, _ = _measure_tracked_text(draw, text, font, tracking_px)
+    x = center_x - total_w * 0.5
+    for i, ch in enumerate(text):
+        if ch == " ":
+            x += max(1.0, float(draw.textlength(" ", font=font))) + (tracking_px if i < len(text) - 1 else 0.0)
+            continue
+        bb = draw.textbbox((0, 0), ch, font=font)
+        draw.text((x - bb[0], top_y), ch, fill=fill, font=font)
+        cw = float(bb[2] - bb[0])
+        x += cw + (tracking_px if i < len(text) - 1 else 0.0)
+
+
+def _render_cinema_70s_title_png(card: TitleCard, width: int, height: int, out_png: Path) -> Path:
+    """Autentisk 1970'er-ekspeditionstitel (spærrede versaler, Safe Zones, diskret skygge, optisk bloom & 2x2 filmkorn)."""
+    safe_margin_x = max(84, int(round(width * 0.09)))
+    max_text_w = width - 2 * safe_margin_x
+
+    # Opbyg linjer: hovedtitel + valgfri subtitle eller eksplicitte lines
+    raw_lines: list[tuple[str, bool]] = []
+    if card.lines:
+        for i, ln in enumerate(card.lines):
+            if ln.strip():
+                raw_lines.append((ln.strip(), i == 0))
+    else:
+        if card.title and card.title.strip():
+            raw_lines.append((card.title.strip(), True))
+        if card.subtitle and card.subtitle.strip():
+            for ln in card.subtitle.splitlines():
+                if ln.strip():
+                    raw_lines.append((ln.strip(), False))
+
+    base_title_sz = int(card.title_size or max(44, round(width * 0.058)))
+    base_sub_sz = int(card.subtitle_size or max(24, round(width * 0.027)))
+    spacing_em = float(card.letter_spacing) if card.letter_spacing > 0.0 else 0.22
+
+    probe_im = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+    probe_draw = ImageDraw.Draw(probe_im)
+
+    # Auto-fit fontstørrelse så hver linje forbliver sikkert inden for 9:16 Safe Zones
+    rendered_lines: list[tuple[str, ImageFont.ImageFont, float, float, bool]] = []
+    for txt, is_primary in raw_lines:
+        sz = base_title_sz if is_primary else base_sub_sz
+        fam = card.font_family if is_primary else ("futura_medium" if card.font_family == "futura_bold" else card.font_family)
+        font = load_title_font(sz, font_family=fam)
+        tr_px = sz * spacing_em
+        tw, th = _measure_tracked_text(probe_draw, txt, font, tr_px)
+        while tw > max_text_w and sz > 16:
+            sz = max(16, int(sz * 0.92))
+            font = load_title_font(sz, font_family=fam)
+            tr_px = sz * spacing_em
+            tw, th = _measure_tracked_text(probe_draw, txt, font, tr_px)
+        rendered_lines.append((txt, font, tr_px, max(float(sz) * 0.95, th), is_primary))
+
+    line_gap = max(14.0, base_sub_sz * 0.72)
+    total_h = sum(item[3] for item in rendered_lines) + line_gap * max(0, len(rendered_lines) - 1)
+    y_ratio = float(card.y_ratio if card.y_ratio is not None else 0.44)
+    center_y = max(height * 0.18 + total_h * 0.5, min(height * 0.70 - total_h * 0.5, height * y_ratio))
+    start_y = center_y - total_h * 0.5
+    cx = width * 0.5
+
+    fg_rgb = _parse_hex_rgb(card.text_color, (242, 232, 207))
+    acc_rgb = _parse_hex_rgb(card.accent_color, fg_rgb)
+
+    # 1. Tekst-lag (ren RGBA)
+    text_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    tdraw = ImageDraw.Draw(text_layer)
+
+    # 2. Diskret mørk film-skygge + valgfri fjerlet 16mm-gradient-scrim bag tekstbåndet (nul hårde kanter)
+    sh_alpha = int(round(max(0.0, min(1.0, card.shadow_opacity)) * 235))
+    shadow_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    sdraw = ImageDraw.Draw(shadow_layer)
+
+    y_cur = start_y
+    for idx, (txt, font, tr_px, lh, is_primary) in enumerate(rendered_lines):
+        col = fg_rgb if (is_primary or idx == 0) else acc_rgb
+        _draw_tracked_text(sdraw, cx + 2.0, y_cur + 4.0, txt, font, tr_px, (10, 8, 6, sh_alpha))
+        _draw_tracked_text(sdraw, cx, y_cur + 2.0, txt, font, tr_px, (10, 8, 6, int(sh_alpha * 0.75)))
+        _draw_tracked_text(tdraw, cx, y_cur, txt, font, tr_px, (col[0], col[1], col[2], 255))
+        y_cur += lh + line_gap
+
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=8.0))
+
+    scrim_op = max(0.0, min(0.85, float(getattr(card, "scrim_opacity", 0.0))))
+    if scrim_op > 0.01:
+        yy = np.linspace(0.0, float(height - 1), height, dtype=np.float32)[:, None]
+        # Bred, organisk Gaussisk 16mm-vignette omkring tekstbåndet (nul synlig båndkant)
+        sigma_y = max(total_h * 1.45, height * 0.13)
+        band = np.exp(-0.5 * ((yy - float(center_y)) / sigma_y) ** 2)
+        scrim_a = np.clip(band * scrim_op * 255.0, 0.0, 255.0).astype(np.uint8)
+        scrim_arr = np.zeros((height, width, 4), dtype=np.uint8)
+        scrim_arr[:, :, 0] = 14
+        scrim_arr[:, :, 1] = 13
+        scrim_arr[:, :, 2] = 11
+        scrim_arr[:, :, 3] = np.repeat(scrim_a, width, axis=1)
+        scrim_im = Image.fromarray(scrim_arr, mode="RGBA")
+        canvas = Image.alpha_composite(scrim_im, shadow_layer)
+    else:
+        canvas = shadow_layer
+
+    # 3. Optisk 16mm-bloom / halation omkring lyse bogstaver
+    bloom_amt = max(0.0, min(0.8, float(card.bloom)))
+    if bloom_amt > 0.005:
+        bw, bh = max(2, width // 4), max(2, height // 4)
+        glow = text_layer.resize((bw, bh), Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(radius=7.0))
+        glow = glow.resize((width, height), Image.Resampling.BILINEAR)
+        g_arr = np.asarray(glow, dtype=np.float32)
+        g_arr[:, :, 3] = np.clip(g_arr[:, :, 3] * min(1.0, bloom_amt * 2.4), 0.0, 255.0)
+        glow = Image.fromarray(g_arr.astype(np.uint8), mode="RGBA")
+        canvas = Image.alpha_composite(canvas, glow)
+
+    # Let 16mm-blødhed på tekstkanter (0.55 px sub-pixel optical softness)
+    text_soft = text_layer.filter(ImageFilter.GaussianBlur(radius=0.55))
+    canvas = Image.alpha_composite(canvas, text_soft)
+
+    # 4. Integreret deterministisk 2x2 filmkorn direkte på titlen (matcher CelStudio's 2x2 grain)
+    grain_amt = max(0.0, min(0.15, float(card.film_grain)))
+    if grain_amt > 0.002:
+        arr = np.asarray(canvas, dtype=np.float32)
+        seed = sum(ord(c) for c in card.id) % 997
+        rng = np.random.default_rng(seed)
+        gh, gw = max(2, height // 2), max(2, width // 2)
+        noise_half = rng.normal(0.0, 255.0 * grain_amt, size=(gh, gw, 1)).astype(np.float32)
+        noise = np.repeat(np.repeat(noise_half, 2, axis=0), 2, axis=1)[:height, :width, :]
+        alpha_mask = (arr[:, :, 3:4] / 255.0)
+        arr[:, :, :3] = np.clip(arr[:, :, :3] + noise * np.clip(alpha_mask * 1.4, 0.0, 1.0), 0.0, 255.0)
+        # Let organisk 16mm alpha-tekstur i bogstaverne
+        arr[:, :, 3:4] = np.clip(arr[:, :, 3:4] + noise * 0.35 * alpha_mask, 0.0, 255.0)
+        canvas = Image.fromarray(arr.astype(np.uint8), mode="RGBA")
+
+    if not card.transparent_overlay:
+        bg_im = Image.new("RGBA", (width, height), (*_parse_hex_rgb(card.bg_color, (14, 13, 11)), 255))
+        canvas = Image.alpha_composite(bg_im, canvas).convert("RGB")
+
+    canvas.save(out_png)
+    return out_png
+
+
 def render_title_card_png(card: TitleCard, width: int, height: int, out_png: Path) -> Path:
+    if getattr(card, "style", "default") == "cinema_70s":
+        return _render_cinema_70s_title_png(card, width, height, out_png)
+
     mode = "RGBA" if card.transparent_overlay else "RGB"
     bg = (0, 0, 0, 0) if card.transparent_overlay else card.bg_color
     im = Image.new(mode, (width, height), bg)
@@ -474,7 +755,7 @@ def _render_single_v1_segment(
         return
 
     media_path = source_media_path(clip, project_root, use_originals, has_crop=(seg.crop is not None or seg.rotate_deg != 0))
-    zoom_filter = build_zoom_filter(seg, tl_dur, timeline.width, timeline.height, timeline.fps)
+    use_subpixel_zoom = abs(seg.zoom_start - 1.0) > 1e-3 or abs(seg.zoom_end - 1.0) > 1e-3
     vf_layout = build_video_filter(
         seg.layout_mode,
         timeline.width,
@@ -482,17 +763,27 @@ def _render_single_v1_segment(
         seg.bg_color,
         look_filter=look_filter,
         exposure_filter=exposure_filter_part(seg.gamma, seg.brightness),
-        zoom_filter=zoom_filter,
+        zoom_filter="",
     )
     r_prefix = rotate_filter_prefix(seg.rotate_deg)
     c_prefix = crop_filter_prefix(seg.crop)
 
+    n_frames = max(1, int(round(tl_dur * timeline.fps)))
     if clip.media_type == "image" and not seg.video_override:
-        vf = f"{r_prefix}{c_prefix}fps={timeline.fps:.3f},{vf_layout},format=yuv420p"
+        if use_subpixel_zoom:
+            vf = f"{r_prefix}{c_prefix}fps={timeline.fps:.3f},{vf_layout},tpad=stop_mode=clone:stop_duration=0.15,format=rgb24"
+            dec_cmd = [
+                get_ffmpeg_bin(), "-hide_banner", "-loglevel", "error",
+                "-loop", "1", "-framerate", f"{timeline.fps:.3f}", "-t", f"{tl_dur + 0.15:.4f}", "-i", str(media_path),
+                "-an", "-vf", vf, "-frames:v", str(n_frames), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+            ]
+            _render_subpixel_zoom_pipe(dec_cmd, seg, n_frames, timeline.width, timeline.height, timeline.fps, seg_out)
+            return
+        vf = f"{r_prefix}{c_prefix}fps={timeline.fps:.3f},{vf_layout},tpad=stop_mode=clone:stop_duration=0.15,format=yuv420p"
         cmd = [
             get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
-            "-loop", "1", "-framerate", f"{timeline.fps:.3f}", "-t", f"{tl_dur:.4f}", "-i", str(media_path),
-            "-an", "-vf", vf, "-t", f"{tl_dur:.4f}",
+            "-loop", "1", "-framerate", f"{timeline.fps:.3f}", "-t", f"{tl_dur + 0.15:.4f}", "-i", str(media_path),
+            "-an", "-vf", vf, "-frames:v", str(n_frames),
             "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M", "-pix_fmt", "yuv420p", str(seg_out),
         ]
     else:
@@ -516,7 +807,7 @@ def _render_single_v1_segment(
             )
             in_args = ["-i", str(stab_path)]
         else:
-            in_args = ["-ss", f"{eff_in_sec:.4f}", "-t", f"{src_dur:.4f}", "-i", str(media_path)]
+            in_args = ["-ss", f"{eff_in_sec:.4f}", "-t", f"{src_dur + 0.10:.4f}", "-i", str(media_path)]
 
         pts_stage = build_speed_ramp_pts_expr(seg, src_dur, tl_dur, eff_speed)
         fps_stage = (
@@ -524,10 +815,18 @@ def _render_single_v1_segment(
             if seg.optical_flow and eff_speed < 0.7 and has_filter("minterpolate")
             else f"fps={timeline.fps:.3f}"
         )
-        vf = f"{r_prefix}{c_prefix}{pts_stage},{fps_stage},{vf_layout},format=yuv420p"
+        if use_subpixel_zoom:
+            vf = f"{r_prefix}{c_prefix}{pts_stage},{fps_stage},{vf_layout},tpad=stop_mode=clone:stop_duration=0.15,format=rgb24"
+            dec_cmd = [
+                get_ffmpeg_bin(), "-hide_banner", "-loglevel", "error",
+                *in_args, "-an", "-vf", vf, "-frames:v", str(n_frames), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+            ]
+            _render_subpixel_zoom_pipe(dec_cmd, seg, n_frames, timeline.width, timeline.height, timeline.fps, seg_out)
+            return
+        vf = f"{r_prefix}{c_prefix}{pts_stage},{fps_stage},{vf_layout},tpad=stop_mode=clone:stop_duration=0.15,format=yuv420p"
         cmd = [
             get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
-            *in_args, "-an", "-vf", vf, "-t", f"{tl_dur:.4f}",
+            *in_args, "-an", "-vf", vf, "-frames:v", str(n_frames),
             "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M", "-pix_fmt", "yuv420p", str(seg_out),
         ]
     subprocess.run(cmd, check=True)
@@ -777,12 +1076,39 @@ def render_timeline(
         for t_idx, card in enumerate(timeline.v2_titles):
             card_png = tmp / f"title_{t_idx:03d}.png"
             render_title_card_png(card, timeline.width, timeline.height, card_png)
-            cmd += ["-loop", "1", "-t", f"{total_dur:.4f}", "-i", str(card_png)]
-            v_next = f"[v_ov_{t_idx}]"
             t_end = card.start_sec + card.duration_sec
-            filter_parts.append(
-                f"{v_cur}[{input_idx}:v]overlay=0:0:enable='between(t,{card.start_sec:.3f},{t_end:.3f})'{v_next}"
+            use_fx_chain = (
+                card.style == "cinema_70s"
+                or card.fade_in_sec > 0.01
+                or card.fade_out_sec > 0.01
+                or card.film_grain > 0.002
             )
+            if use_fx_chain:
+                cmd += ["-loop", "1", "-framerate", f"{timeline.fps:.3f}", "-t", f"{card.duration_sec:.4f}", "-i", str(card_png)]
+                t_lbl = f"[tcard_{t_idx}]"
+                v_next = f"[v_ov_{t_idx}]"
+                t_chain = ["format=rgba"]
+                if card.film_grain > 0.002:
+                    # Levende tidsmæssigt filmkorn i RGB-kanaler (alpha bevares uændret så 0-alpha forbliver transparent)
+                    g_str = max(2, min(14, int(round(card.film_grain * 220.0))))
+                    t_chain.append(f"noise=c0s={g_str}:c1s={g_str}:c2s={g_str}:c0f=t+u:c1f=t+u:c2f=t+u")
+                if card.fade_in_sec > 0.01:
+                    t_chain.append(f"fade=t=in:st=0:d={min(card.fade_in_sec, card.duration_sec * 0.45):.4f}:alpha=1")
+                if card.fade_out_sec > 0.01:
+                    fout_d = min(card.fade_out_sec, card.duration_sec * 0.45)
+                    fout_st = max(0.0, card.duration_sec - fout_d)
+                    t_chain.append(f"fade=t=out:st={fout_st:.4f}:d={fout_d:.4f}:alpha=1")
+                t_chain.append(f"setpts=PTS-STARTPTS+{card.start_sec:.4f}/TB")
+                filter_parts.append(f"[{input_idx}:v]{','.join(t_chain)}{t_lbl}")
+                filter_parts.append(
+                    f"{v_cur}{t_lbl}overlay=0:0:eof_action=pass:enable='between(t,{card.start_sec:.4f},{t_end:.4f})'{v_next}"
+                )
+            else:
+                cmd += ["-loop", "1", "-t", f"{total_dur:.4f}", "-i", str(card_png)]
+                v_next = f"[v_ov_{t_idx}]"
+                filter_parts.append(
+                    f"{v_cur}[{input_idx}:v]overlay=0:0:enable='between(t,{card.start_sec:.3f},{t_end:.3f})'{v_next}"
+                )
             v_cur = v_next
             input_idx += 1
 

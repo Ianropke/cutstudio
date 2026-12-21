@@ -190,17 +190,30 @@ class VideoSegment(BaseModel):
 
 
 class TitleCard(BaseModel):
-    """V2 grafisk kort (f.eks. kapitelkort eller slutkort)."""
+    """V2 grafisk kort (f.eks. kapitelkort, 70'er-ekspeditionstitel eller slutkort)."""
 
     id: str
     start_sec: float = Field(ge=0.0)
     duration_sec: float = Field(gt=0.0)
     title: str
     subtitle: str | None = None
+    lines: list[str] | None = None
     bg_color: str = "#F4EFE6"
     text_color: str = "#1F2421"
     accent_color: str = "#B5382A"
     transparent_overlay: bool = False
+    style: Literal["default", "cinema_70s"] = "default"
+    font_family: Literal["futura_bold", "helvetica_bold", "baskerville_bold"] = "futura_bold"
+    y_ratio: float | None = Field(default=None, ge=0.08, le=0.90)
+    letter_spacing: float = Field(default=0.0, ge=0.0, le=0.8)
+    title_size: int | None = Field(default=None, ge=18, le=180)
+    subtitle_size: int | None = Field(default=None, ge=14, le=120)
+    fade_in_sec: float = Field(default=0.0, ge=0.0, le=2.0)
+    fade_out_sec: float = Field(default=0.0, ge=0.0, le=2.0)
+    bloom: float = Field(default=0.0, ge=0.0, le=0.8)
+    film_grain: float = Field(default=0.0, ge=0.0, le=0.15)
+    shadow_opacity: float = Field(default=0.55, ge=0.0, le=1.0)
+    scrim_opacity: float = Field(default=0.0, ge=0.0, le=0.85)
 
 
 class WebOverlay(BaseModel):

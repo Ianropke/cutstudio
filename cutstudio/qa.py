@@ -109,7 +109,8 @@ def validate_timeline_qa(
 
     # 2. V2 titelkort: læsehastighed & 9:16 safe zones
     for card in timeline.v2_titles:
-        words = len([w for w in f"{card.title} {card.subtitle or ''}".split() if w.strip()])
+        all_txt = " ".join([card.title, card.subtitle or "", *(card.lines or [])])
+        words = len([w for w in all_txt.split() if w.strip()])
         wps = words / max(0.2, card.duration_sec)
         if wps > 3.5 or card.duration_sec < 1.8:
             issues.append(
@@ -122,15 +123,28 @@ def validate_timeline_qa(
                 )
             )
         if timeline.aspect_ratio == "9:16" and card.transparent_overlay:
-            issues.append(
-                QAIssue(
-                    severity="warning",
-                    code="safe_zone",
-                    message=f"Overlay-titelkort '{card.id}' i 9:16 nederste tredjedel kan kollidere med Reels/Shorts UI-bund.",
-                    target_id=card.id,
-                    time_sec=card.start_sec,
+            if card.style == "cinema_70s":
+                yr = float(card.y_ratio if card.y_ratio is not None else 0.44)
+                if yr < 0.16 or yr > 0.72:
+                    issues.append(
+                        QAIssue(
+                            severity="warning",
+                            code="safe_zone",
+                            message=f"70'er-titelkort '{card.id}' ved y_ratio={yr:.2f} ligger uden for 9:16 Safe Zone (0.16..0.72).",
+                            target_id=card.id,
+                            time_sec=card.start_sec,
+                        )
+                    )
+            else:
+                issues.append(
+                    QAIssue(
+                        severity="warning",
+                        code="safe_zone",
+                        message=f"Overlay-titelkort '{card.id}' i 9:16 nederste tredjedel kan kollidere med Reels/Shorts UI-bund.",
+                        target_id=card.id,
+                        time_sec=card.start_sec,
+                    )
                 )
-            )
         elif timeline.aspect_ratio == "4:5" and card.transparent_overlay:
             issues.append(
                 QAIssue(

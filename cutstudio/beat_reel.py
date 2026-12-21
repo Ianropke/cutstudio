@@ -144,7 +144,7 @@ def plan_reel_segments(
 
         # Energistyret transition-varighed & eksakt drift-kompensation mod xfade-overlap
         if trans_in != "cut":
-            req_ov = 0.30 if tier == "low" else (0.18 if tier == "rising" else 0.12)
+            req_ov = float(bseg.get("transition_duration_sec") or (0.30 if tier == "low" else (0.18 if tier == "rising" else 0.12)))
             max_ov = min(req_ov, prev_dur * 0.4, active_dur * 0.4)
             eff_ov = quantize_to_fps(max(0.0, max_ov), fps)
             if eff_ov < 0.06:
@@ -203,11 +203,17 @@ def plan_reel_segments(
             ramp = "none"
             ramp_str = 0.0
 
+        if bseg.get("recommended_speed_ramp_strength") is not None:
+            ramp_str = float(bseg["recommended_speed_ramp_strength"])
+
         if is_image:
             ramp = "none"
             ramp_str = 0.0
 
-        seg_note = f"{sec_lbl} ({tier})" + (" · IG Sync Landmark" if is_lm else "")
+        z_ax = float(bseg.get("zoom_anchor_x", entry.get("zoom_anchor_x", 0.5)))
+        z_ay = float(bseg.get("zoom_anchor_y", entry.get("zoom_anchor_y", 0.5)))
+
+        seg_note = str(bseg.get("note") or (f"{sec_lbl} ({tier})" + (" · IG Sync Landmark" if is_lm else "")))
         seg = VideoSegment(
             id=f"rseg_{idx + 1:02d}",
             clip_id=clip_id,
@@ -219,6 +225,8 @@ def plan_reel_segments(
             zoom_start=max(1.0, min(2.0, z0)),
             zoom_end=max(1.0, min(2.0, z1)),
             zoom_ease=z_ease,  # type: ignore[arg-type]
+            zoom_anchor_x=max(0.0, min(1.0, z_ax)),
+            zoom_anchor_y=max(0.0, min(1.0, z_ay)),
             speed_ramp=ramp,  # type: ignore[arg-type]
             speed_ramp_strength=max(0.0, min(0.85, ramp_str)),
             use_source_audio=False,
