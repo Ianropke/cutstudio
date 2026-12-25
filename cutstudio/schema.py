@@ -187,6 +187,8 @@ class VideoSegment(BaseModel):
     bridge_span_id: str | None = None
     library_refs: list[str] = Field(default_factory=list)
     companion_panels: list[CompanionPanel] = Field(default_factory=list)
+    source_type: Literal["photo", "video", "blender_3d"] = "video"
+    overlay_layers: list[dict[str, Any]] = Field(default_factory=list)
     use_source_audio: bool = True
     audio_gain_db: float = 0.0
     audio_in_offset: float = 0.0
@@ -321,6 +323,7 @@ class Timeline(BaseModel):
     mute_music_track_on_export: bool = False
     planned_silent_tail_sec: float = Field(default=0.0, ge=0.0)
     beat_map_path: str | None = None
+    visual_glue: dict[str, Any] | None = None
 
     @field_validator("fps")
     @classmethod

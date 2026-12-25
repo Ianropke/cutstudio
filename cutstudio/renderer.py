@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures
+import glob
+import hashlib
 import json
 import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -125,6 +127,176 @@ def scale_web_overlay_safe_box(
     ]
 
 
+def _eval_overlay_ease(ease: str, u: float) -> float:
+    u = max(0.0, min(1.0, float(u)))
+    low = str(ease or "linear").strip().lower()
+    if low in ("ease_out", "easeout"):
+        return 1.0 - (1.0 - u) * (1.0 - u)
+    if low in ("ease_in_out", "easeinout"):
+        return 2.0 * u * u if u < 0.5 else 1.0 - 2.0 * ((1.0 - u) ** 2)
+    return u
+
+
+def _interp_overlay_transform(ov: dict[str, Any], t_sec: float, tl_dur: float, W: int, H: int) -> dict[str, float]:
+    t_start = float(ov.get("t_start", 0.0) or 0.0)
+    t_end = float(ov["t_end"]) if ov.get("t_end") is not None else tl_dur
+    raw_kfs = ov.get("keyframes")
+    pts: list[dict[str, float | str]] = []
+    if isinstance(raw_kfs, list) and raw_kfs:
+        for kf in raw_kfs:
+            if not isinstance(kf, dict):
+                continue
+            kt = float(kf.get("t_sec", kf.get("t", 0.0)) or 0.0)
+            pts.append({
+                "t": kt,
+                "x": float(kf.get("x", 0.5) if kf.get("x") is not None else 0.5),
+                "y": float(kf.get("y", 0.5) if kf.get("y") is not None else 0.5),
+                "scale": float(kf.get("scale", 1.0) or 1.0),
+                "rot": float(kf.get("rotation_deg", kf.get("rot", 0.0)) or 0.0),
+                "opacity": max(0.0, min(1.0, float(kf.get("opacity", 1.0) if kf.get("opacity") is not None else 1.0))),
+                "ease": str(kf.get("ease") or ov.get("easing") or "linear"),
+            })
+        pts.sort(key=lambda p: float(p["t"]))
+    else:
+        ts = dict(ov.get("transform_start") or {})
+        te = dict(ov.get("transform_end") or ts)
+        ease_n = str(ov.get("easing") or "linear")
+        pts = [
+            {
+                "t": t_start,
+                "x": float(ts.get("x", 0.5) if ts.get("x") is not None else 0.5),
+                "y": float(ts.get("y", 0.5) if ts.get("y") is not None else 0.5),
+                "scale": float(ts.get("scale", 1.0) or 1.0),
+                "rot": float(ts.get("rotation_deg", ts.get("rot", 0.0)) or 0.0),
+                "opacity": max(0.0, min(1.0, float(ts.get("opacity", 1.0) if ts.get("opacity") is not None else 1.0))),
+                "ease": "linear",
+            },
+            {
+                "t": max(t_start, t_end),
+                "x": float(te.get("x", 0.5) if te.get("x") is not None else 0.5),
+                "y": float(te.get("y", 0.5) if te.get("y") is not None else 0.5),
+                "scale": float(te.get("scale", 1.0) or 1.0),
+                "rot": float(te.get("rotation_deg", te.get("rot", 0.0)) or 0.0),
+                "opacity": max(0.0, min(1.0, float(te.get("opacity", 1.0) if te.get("opacity") is not None else 1.0))),
+                "ease": ease_n,
+            },
+        ]
+
+    if t_sec <= float(pts[0]["t"]):
+        cur = pts[0]
+    elif t_sec >= float(pts[-1]["t"]):
+        cur = pts[-1]
+    else:
+        cur = pts[-1]
+        for a, b in zip(pts, pts[1:]):
+            ta, tb = float(a["t"]), float(b["t"])
+            if ta <= t_sec <= tb:
+                eu = _eval_overlay_ease(str(b["ease"]), (t_sec - ta) / max(1e-4, tb - ta))
+                cur = {
+                    "x": float(a["x"]) + (float(b["x"]) - float(a["x"])) * eu,
+                    "y": float(a["y"]) + (float(b["y"]) - float(a["y"])) * eu,
+                    "scale": float(a["scale"]) + (float(b["scale"]) - float(a["scale"])) * eu,
+                    "rot": float(a["rot"]) + (float(b["rot"]) - float(a["rot"])) * eu,
+                    "opacity": float(a["opacity"]) + (float(b["opacity"]) - float(a["opacity"])) * eu,
+                }
+                break
+
+    xv, yv = float(cur["x"]), float(cur["y"])
+    px = xv * W if -2.0 <= xv <= 2.0 else xv
+    py = yv * H if -2.0 <= yv <= 2.0 else yv
+    return {
+        "px": px,
+        "py": py,
+        "scale": max(0.05, float(cur["scale"])),
+        "rot": float(cur["rot"]),
+        "opacity": max(0.0, min(1.0, float(cur["opacity"]))),
+    }
+
+
+def _resolve_cutstudio_overlay_frames(
+    ov: dict[str, Any],
+    idx_ov: int,
+    project_root: Path,
+    work_dir: Path,
+    W: int,
+    H: int,
+    fps: float,
+) -> list[Path]:
+    raw_ref = str(ov.get("_resolved_frames_dir") or ov.get("path") or ov.get("file") or "").strip()
+    if not raw_ref:
+        return []
+    p = resolve_project_path(project_root, raw_ref)
+    if p.is_dir():
+        return sorted(f for f in p.iterdir() if f.is_file() and f.suffix.lower() in (".png", ".webp") and not f.name.startswith("."))
+    if "%" in raw_ref:
+        parent = resolve_project_path(project_root, str(Path(raw_ref).parent))
+        return sorted(Path(f) for f in glob.glob(str(parent / "*.png")))
+    if p.is_file():
+        if p.suffix.lower() in (".png", ".webp", ".jpg", ".jpeg"):
+            return [p]
+        ov_dir = work_dir / f"ov_rgba_{idx_ov:02d}"
+        ov_dir.mkdir(parents=True, exist_ok=True)
+        vf = (
+            f"fps={fps:.3f},scale={W}:{H}:force_original_aspect_ratio=decrease,"
+            f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,format=rgba"
+        )
+        subprocess.run(
+            [
+                get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(p), "-vf", vf, "-pix_fmt", "rgba", str(ov_dir / "frame_%05d.png"),
+            ],
+            check=True,
+        )
+        return sorted(ov_dir.glob("frame_*.png"))
+    return []
+
+
+def _composite_overlay_layers_on_rgb(
+    base_rgb_bytes: bytes,
+    ov_items: list[tuple[dict[str, Any], list[Path]]],
+    t_sec: float,
+    tl_dur: float,
+    W: int,
+    H: int,
+    fps: float,
+) -> bytes:
+    if not ov_items:
+        return base_rgb_bytes
+    canvas = Image.frombytes("RGB", (W, H), base_rgb_bytes).convert("RGBA")
+    for ov, frames in ov_items:
+        if not frames:
+            continue
+        t_start = float(ov.get("t_start", 0.0) or 0.0)
+        t_end = float(ov["t_end"]) if ov.get("t_end") is not None else tl_dur
+        if t_sec < t_start - 1e-4 or t_sec > t_end + 1e-4:
+            continue
+        tr = _interp_overlay_transform(ov, t_sec, tl_dur, W, H)
+        if tr["opacity"] <= 0.005:
+            continue
+        ov_fps = float(ov.get("fps") or fps)
+        f_idx = int(round(max(0.0, t_sec - t_start) * ov_fps))
+        f_idx = (f_idx % len(frames)) if bool(ov.get("loop", True)) else min(f_idx, len(frames) - 1)
+        with Image.open(frames[f_idx]) as raw_ov:
+            sp = raw_ov.convert("RGBA")
+        if bool(ov.get("full_canvas", False)) or (sp.size != (W, H) and abs(sp.size[0] / max(1, sp.size[1]) - W / max(1, H)) < 0.05):
+            if sp.size != (W, H):
+                sp = sp.resize((W, H), Image.Resampling.LANCZOS)
+        sc = tr["scale"]
+        if abs(sc - 1.0) > 1e-3:
+            nw = max(2, int(round(sp.size[0] * sc)))
+            nh = max(2, int(round(sp.size[1] * sc)))
+            sp = sp.resize((nw, nh), Image.Resampling.BILINEAR)
+        if abs(tr["rot"]) > 0.05:
+            sp = sp.rotate(-tr["rot"], resample=Image.Resampling.BILINEAR, expand=True)
+        if tr["opacity"] < 0.999:
+            a_ch = sp.getchannel("A").point(lambda v: int(v * tr["opacity"]))
+            sp.putalpha(a_ch)
+        paste_x = int(round(tr["px"] - sp.size[0] * 0.5))
+        paste_y = int(round(tr["py"] - sp.size[1] * 0.5))
+        canvas.alpha_composite(sp, (paste_x, paste_y))
+    return canvas.convert("RGB").tobytes()
+
+
 def _render_subpixel_zoom_pipe(
     dec_cmd: list[str],
     seg: VideoSegment,
@@ -135,15 +307,20 @@ def _render_subpixel_zoom_pipe(
     seg_out: Path,
     *,
     render_profile: str = "master",
+    ov_items: list[tuple[dict[str, Any], list[Path]]] | None = None,
+    tl_dur: float = 1.0,
+    post_look_filter: str = "",
 ) -> None:
-    """Frame-eksakt 2-vejs FFmpeg RGB24 pipe til sub-pixel eksponentiel zoom, beat-stutters og stepped FPS."""
+    """Frame-eksakt 2-vejs FFmpeg RGB24 pipe til sub-pixel eksponentiel zoom, overlay_layers, beat-stutters og stepped FPS."""
     frame_bytes = width * height * 3
     enc_cmd = [
         get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", f"{fps:.3f}", "-i", "pipe:0",
         "-an", "-frames:v", str(n_frames),
-        *_video_encode_args(render_profile, "8M"), str(seg_out),
     ]
+    if post_look_filter:
+        enc_cmd += ["-vf", f"{post_look_filter},format=yuv420p"]
+    enc_cmd += [*_video_encode_args(render_profile, "8M"), str(seg_out)]
     z0 = max(1.0, float(seg.zoom_start))
     z1 = max(1.0, float(seg.zoom_end))
     ratio = z1 / max(0.01, z0)
@@ -221,6 +398,12 @@ def _render_subpixel_zoom_pipe(
                     im = Image.frombytes("RGB", (width, height), out_buf)
                     zoomed = im.resize((width, height), resample=Image.Resampling.BILINEAR, box=(x0, y0, x0 + cw, y0 + ch))
                     out_buf = zoomed.tobytes()
+
+            # Composite hybrid overlay_layers BEFORE echo/look_filter so visual_glue unifies all layers
+            if ov_items:
+                out_buf = _composite_overlay_layers_on_rgb(
+                    out_buf, ov_items, i / max(1.0, fps), tl_dur, width, height, fps
+                )
 
             # Optional temporal frame-echo / step-printing blend over bounded ring buffer
             if echo_n >= 2:
@@ -636,7 +819,44 @@ def rotate_filter_prefix(rotate_deg: int) -> str:
     return ""
 
 
-def build_look_filter(timeline: Timeline, project_root: Path) -> str:
+def build_visual_glue_filter(
+    vg_cfg: dict[str, Any] | None,
+    eff_fps: float,
+    *,
+    proxy_fast: bool = False,
+) -> tuple[str, float | None]:
+    """Build FFmpeg filter string & optional target_fps cadence from global visual_glue config."""
+    if not isinstance(vg_cfg, dict) or vg_cfg.get("enabled", True) is False:
+        return "", None
+    grade = str(vg_cfg.get("grade_preset") or "none").strip().lower()
+    grain_amt = max(0.0, min(1.0, float(vg_cfg.get("grain_amount", 0.0) or 0.0)))
+    target_fps = float(vg_cfg["target_fps"]) if vg_cfg.get("target_fps") else None
+
+    parts: list[str] = []
+    if grade == "film_warm":
+        parts.append("eq=contrast=1.06:saturation=1.06")
+        if has_filter("colorbalance"):
+            parts.append("colorbalance=rs=0.03:bs=-0.04:rh=0.06:bh=-0.06")
+    elif grade == "cool_slate":
+        parts.append("eq=contrast=1.08:saturation=0.90")
+        if has_filter("colorbalance"):
+            parts.append("colorbalance=rs=-0.05:bs=0.06:rh=-0.03:bh=0.05")
+    elif grade == "mono_soft":
+        parts.append("hue=s=0,eq=contrast=1.08:brightness=0.02")
+
+    if (not proxy_fast) and grain_amt > 0.001:
+        strength = max(1, min(16, int(round(grain_amt * 14.0))))
+        parts.append(f"noise=alls={strength}:allf=t")
+
+    return ",".join(parts), target_fps
+
+
+def build_look_filter(
+    timeline: Timeline,
+    project_root: Path,
+    *,
+    proxy_fast: bool = False,
+) -> str:
     parts: list[str] = []
     if timeline.look_lut:
         lut_p = resolve_project_path(project_root, timeline.look_lut)
@@ -649,6 +869,9 @@ def build_look_filter(timeline: Timeline, project_root: Path) -> str:
     if timeline.film_grain > 0:
         strength = max(1, int(round(timeline.film_grain)))
         parts.append(f"noise=alls={strength}:allf=t")
+    vg_flt, _ = build_visual_glue_filter(getattr(timeline, "visual_glue", None), timeline.fps, proxy_fast=proxy_fast)
+    if vg_flt:
+        parts.append(vg_flt)
     return ",".join(parts)
 
 
@@ -929,22 +1152,43 @@ def _render_single_v1_segment(
         return
 
     media_path = source_media_path(clip, project_root, use_originals, has_crop=(seg.crop is not None or seg.rotate_deg != 0))
+    ov_layers_cfg = list(getattr(seg, "overlay_layers", None) or [])
+    ov_items: list[tuple[dict[str, Any], list[Path]]] = []
+    if ov_layers_cfg:
+        for oi, ov_cfg in enumerate(ov_layers_cfg):
+            if isinstance(ov_cfg, dict):
+                frames_ov = _resolve_cutstudio_overlay_frames(ov_cfg, oi, project_root, work_dir / f"seg_{idx_i:03d}", W, H, out_fps)
+                if frames_ov:
+                    ov_items.append((ov_cfg, frames_ov))
+
     use_subpixel_zoom = (
         abs(seg.zoom_start - 1.0) > 1e-3
         or abs(seg.zoom_end - 1.0) > 1e-3
         or bool(getattr(seg, "stutter_events", None))
         or bool(getattr(seg, "output_stepped_fps", None))
         or bool(getattr(seg, "frame_echo", None))
+        or bool(ov_items)
     )
+    _, vg_target_fps = build_visual_glue_filter(
+        getattr(timeline, "visual_glue", None), out_fps, proxy_fast=(eff_prof == "proxy")
+    )
+    vg_cadence_flt = ""
+    if vg_target_fps and vg_target_fps > 0.0 and vg_target_fps < out_fps - 0.1:
+        vg_cadence_flt = f"fps={vg_target_fps:.3f},fps={out_fps:.3f}"
+
+    # When hybrid overlay_layers exist, defer look_filter (incl. visual_glue) until AFTER overlay compositing
+    dec_look = "" if ov_items else look_filter
     vf_layout = build_video_filter(
         seg.layout_mode,
         W,
         H,
         seg.bg_color,
-        look_filter=look_filter,
+        look_filter=dec_look,
         exposure_filter=exposure_filter_part(seg.gamma, seg.brightness),
         zoom_filter="",
     )
+    post_look_parts = [x for x in [look_filter if ov_items else "", vg_cadence_flt] if x]
+    post_look_flt = ",".join(post_look_parts)
     r_prefix = rotate_filter_prefix(seg.rotate_deg)
     c_prefix = crop_filter_prefix(seg.crop)
 
@@ -957,9 +1201,13 @@ def _render_single_v1_segment(
                 "-loop", "1", "-framerate", f"{out_fps:.3f}", "-t", f"{tl_dur + 0.15:.4f}", "-i", str(media_path),
                 "-an", "-vf", vf, "-frames:v", str(n_frames), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
             ]
-            _render_subpixel_zoom_pipe(dec_cmd, seg, n_frames, W, H, out_fps, seg_out, render_profile=eff_prof)
+            _render_subpixel_zoom_pipe(
+                dec_cmd, seg, n_frames, W, H, out_fps, seg_out,
+                render_profile=eff_prof, ov_items=ov_items, tl_dur=tl_dur, post_look_filter=post_look_flt,
+            )
             return
-        vf = f"{r_prefix}{c_prefix}fps={out_fps:.3f},{vf_layout},tpad=stop_mode=clone:stop_duration=0.15,format=yuv420p"
+        cad_part = f",{vg_cadence_flt}" if vg_cadence_flt else ""
+        vf = f"{r_prefix}{c_prefix}fps={out_fps:.3f},{vf_layout}{cad_part},tpad=stop_mode=clone:stop_duration=0.15,format=yuv420p"
         cmd = [
             get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
             "-loop", "1", "-framerate", f"{out_fps:.3f}", "-t", f"{tl_dur + 0.15:.4f}", "-i", str(media_path),
@@ -1001,9 +1249,13 @@ def _render_single_v1_segment(
                 get_ffmpeg_bin(), "-hide_banner", "-loglevel", "error",
                 *in_args, "-an", "-vf", vf, "-frames:v", str(n_frames), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
             ]
-            _render_subpixel_zoom_pipe(dec_cmd, seg, n_frames, W, H, out_fps, seg_out, render_profile=eff_prof)
+            _render_subpixel_zoom_pipe(
+                dec_cmd, seg, n_frames, W, H, out_fps, seg_out,
+                render_profile=eff_prof, ov_items=ov_items, tl_dur=tl_dur, post_look_filter=post_look_flt,
+            )
             return
-        vf = f"{r_prefix}{c_prefix}{pts_stage},{fps_stage},{vf_layout},tpad=stop_mode=clone:stop_duration=0.15,format=yuv420p"
+        cad_part = f",{vg_cadence_flt}" if vg_cadence_flt else ""
+        vf = f"{r_prefix}{c_prefix}{pts_stage},{fps_stage},{vf_layout}{cad_part},tpad=stop_mode=clone:stop_duration=0.15,format=yuv420p"
         cmd = [
             get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
             *in_args, "-an", "-vf", vf, "-frames:v", str(n_frames),
@@ -1121,7 +1373,7 @@ def render_timeline(
     clips_map = index.by_id()
     layout = timeline.computed_v1_layout()
     total_dur = timeline.total_duration_sec
-    look_filter = build_look_filter(timeline, project_root)
+    look_filter = build_look_filter(timeline, project_root, proxy_fast=(eff_profile == "proxy"))
     can_stab = has_filter("vidstabdetect") and has_filter("vidstabtransform")
 
     cache = SegmentCache(project_root / ".segment_cache") if use_cache else None
@@ -1144,6 +1396,17 @@ def render_timeline(
                 )
                 if cache else None
             )
+            if key and (getattr(seg, "overlay_layers", None) or getattr(timeline, "visual_glue", None)):
+                extra_blob = json.dumps(
+                    {
+                        "ov": getattr(seg, "overlay_layers", None) or [],
+                        "vg": getattr(timeline, "visual_glue", None),
+                        "st": getattr(seg, "source_type", "video"),
+                        "pf": eff_profile,
+                    },
+                    sort_keys=True,
+                )
+                key = hashlib.sha256(f"{key}:{extra_blob}".encode("utf-8")).hexdigest()[:24]
             cached_path = cache.get(key) if (cache and key) else None
             if cached_path is not None:
                 seg_files[idx_i] = cached_path

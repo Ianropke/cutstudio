@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 import shutil
@@ -163,24 +164,28 @@ def plan_reel_segments(
             in_sec = 0.0
             out_sec = round(target_tl_dur, 4)
         else:
-            # Brug handle_pre_sec til xfade-headroom når muligt, ellers træk fra post-handle
-            if eff_ov > 0.0 and pre_h >= eff_ov:
+            if entry.get("trim_start_sec") is not None:
+                in_sec = round(max(0.0, float(entry["trim_start_sec"])), 4)
+            elif eff_ov > 0.0 and pre_h >= eff_ov:
                 in_sec = round(pre_h - eff_ov, 4)
             else:
                 in_sec = round(max(0.0, min(pre_h, max(0.0, clip_dur - target_tl_dur))), 4)
+            max_end = float(entry["trim_end_sec"]) if entry.get("trim_end_sec") is not None else clip_dur
+            max_end = min(clip_dur, max_end) if clip_dur > 0 else max_end
             out_sec = round(in_sec + target_tl_dur, 4)
-            if out_sec > clip_dur:
-                # Klem først ved at flytte in_sec fremad (forbrug pre-handle), dernæst drop evt. xfade
-                shift = out_sec - clip_dur
-                if in_sec >= shift:
+            if out_sec > max_end:
+                shift = out_sec - max_end
+                if entry.get("trim_start_sec") is None and in_sec >= shift:
                     in_sec = round(in_sec - shift, 4)
                     out_sec = round(in_sec + target_tl_dur, 4)
                 else:
-                    in_sec = 0.0
+                    if entry.get("trim_start_sec") is None:
+                        in_sec = 0.0
                     trans_in = "cut"
                     eff_ov = 0.0
-                    target_tl_dur = quantize_to_fps(min(active_dur, clip_dur), fps)
-                    out_sec = round(min(clip_dur, target_tl_dur), 4)
+                    avail = max(0.05, max_end - in_sec)
+                    target_tl_dur = quantize_to_fps(min(active_dur, avail), fps)
+                    out_sec = round(min(max_end, in_sec + target_tl_dur), 4)
             if out_sec <= in_sec:
                 in_sec = 0.0
                 out_sec = round(max(0.05, clip_dur), 4)
@@ -267,7 +272,9 @@ def plan_reel_segments(
             stutter_events=stutter_objs,
             output_stepped_fps=out_stepped,
             frame_echo=frame_echo_obj,
-            use_source_audio=False,
+            source_type=str(entry.get("source_type") or ("photo" if is_image else "video")),  # type: ignore[arg-type]
+            overlay_layers=list(entry.get("overlay_layers") or []),
+            use_source_audio=bool(entry.get("keep_source_audio", False)),
             transition_in=trans_in,  # type: ignore[arg-type]
             transition_duration_sec=max(0.06, round(eff_ov if eff_ov > 0 else 0.24, 4)),
             note=seg_note,
@@ -382,6 +389,17 @@ def build_beat_synced_timeline(
     else:
         raise ValueError("Angiv enten beat_map eller beat_map_path.")
 
+    dir_doc: dict[str, Any] | None = None
+    if direction is not None:
+        dir_doc = validate_direction(direction)
+    elif direction_path is not None:
+        dp = Path(direction_path)
+        if not dp.is_absolute():
+            dp = root / dp
+        dir_doc = validate_direction(dp)
+
+    eff_profile = normalize_render_profile(render_profile or (dir_doc.get("render_profile") if dir_doc else None))
+
     clip_entries: list[dict[str, Any]] = []
     if cel_manifest_path is not None and auto_ingest_cel_clips:
         mp = Path(cel_manifest_path)
@@ -403,6 +421,86 @@ def build_beat_synced_timeline(
                 "handle_pre_sec": handle_pre_sec if c.media_type == "video" else 0.0,
             })
 
+        if dir_doc and dir_doc.get("shots"):
+            dir_shots = list(dir_doc["shots"])
+            if not clip_entries:
+                # Auto-register video/photo paths from direction shots when project index is empty
+                for si, sh in enumerate(dir_shots):
+                    src_type = str(sh.get("source_type") or "photo").lower()
+                    raw_media = sh.get("source_video") or sh.get("video_path") or (sh.get("images") or [None])[0]
+                    if not raw_media:
+                        continue
+                    mp_abs = Path(str(raw_media))
+                    if not mp_abs.is_absolute():
+                        mp_abs = root / mp_abs
+                    if not mp_abs.is_file():
+                        continue
+                    cid_s = slugify(f"dir_{tid}_{si + 1:02d}")
+                    is_img_s = src_type == "photo"
+                    if is_img_s:
+                        from PIL import Image as _PilImage
+                        with _PilImage.open(mp_abs) as _im:
+                            mw, mh = _im.size
+                        dur_s = float(sh.get("duration_sec") or 4.0)
+                        fps_s = float(fps_val)
+                        has_a = False
+                    else:
+                        info_s = probe_media_streams(mp_abs)
+                        mw = int(info_s.get("width") or 1080)
+                        mh = int(info_s.get("height") or 1920)
+                        fps_s = _parse_fps_str(info_s.get("r_frame_rate"), float(fps_val))
+                        dur_s = float(info_s.get("duration_sec") or 4.0)
+                        has_a = bool(info_s.get("audio_streams", 0) > 0)
+                    orient_s = "vertical" if mh > mw else ("square" if mh == mw else "horizontal")
+                    cmap[cid_s] = ClipEntry(
+                        clip_id=cid_s,
+                        media_type="image" if is_img_s else "video",
+                        source_path=str(mp_abs.resolve()),
+                        duration_sec=max(0.1, dur_s),
+                        width=mw,
+                        height=mh,
+                        display_width=mw,
+                        display_height=mh,
+                        orientation=orient_s,
+                        fps=round(fps_s, 3),
+                        avg_fps=round(fps_s, 3),
+                        has_audio=has_a,
+                    )
+                    clip_entries.append({
+                        "clip_id": cid_s,
+                        "media_type": "image" if is_img_s else "video",
+                        "duration_sec": max(0.1, dur_s),
+                        "handle_pre_sec": 0.0 if is_img_s else handle_pre_sec,
+                        "source_type": src_type,
+                        "trim_start_sec": sh.get("trim_start_sec"),
+                        "trim_end_sec": sh.get("trim_end_sec"),
+                        "keep_source_audio": bool(sh.get("keep_source_audio", False)),
+                        "overlay_layers": list(sh.get("overlay_layers") or []),
+                    })
+                idx.clips = list(cmap.values())
+                idx.generated_at = dt.datetime.now(dt.timezone.utc).isoformat()
+                store.save_index(pid, idx)
+            else:
+                # Expand/annotate clip_entries per direction shot
+                annotated: list[dict[str, Any]] = []
+                n_map = max(len(clip_entries), len(dir_shots))
+                for si in range(n_map):
+                    base_e = dict(clip_entries[si % len(clip_entries)])
+                    if si < len(dir_shots):
+                        sh = dir_shots[si]
+                        if sh.get("source_type"):
+                            base_e["source_type"] = sh["source_type"]
+                        if sh.get("trim_start_sec") is not None:
+                            base_e["trim_start_sec"] = sh["trim_start_sec"]
+                        if sh.get("trim_end_sec") is not None:
+                            base_e["trim_end_sec"] = sh["trim_end_sec"]
+                        if sh.get("keep_source_audio") is not None:
+                            base_e["keep_source_audio"] = bool(sh["keep_source_audio"])
+                        if sh.get("overlay_layers"):
+                            base_e["overlay_layers"] = list(sh["overlay_layers"])
+                    annotated.append(base_e)
+                clip_entries = annotated
+
     if not clip_entries:
         raise ValueError("Ingen klip fundet til beat-synced tidslinje.")
 
@@ -412,7 +510,7 @@ def build_beat_synced_timeline(
         fps=fps_val,
         default_handle_pre_sec=handle_pre_sec,
         layout_mode=layout_mode,
-        clip_order=clip_ids if (cel_manifest_path is None and clip_ids) else None,
+        clip_order=clip_ids if (cel_manifest_path is None and clip_ids and not (dir_doc and dir_doc.get("shots"))) else None,
     )
 
     # Markers: downbeats, section transitions og Instagram sync landmark
@@ -445,17 +543,6 @@ def build_beat_synced_timeline(
     elif bmap.get("source_audio_path") and Path(bmap["source_audio_path"]).exists():
         eff_audio_src = str(bmap["source_audio_path"])
         in_audio_sec = float(bmap.get("original_start_sec", 0.0))
-
-    dir_doc: dict[str, Any] | None = None
-    if direction is not None:
-        dir_doc = validate_direction(direction)
-    elif direction_path is not None:
-        dp = Path(direction_path)
-        if not dp.is_absolute():
-            dp = root / dp
-        dir_doc = validate_direction(dp)
-
-    eff_profile = normalize_render_profile(render_profile or (dir_doc.get("render_profile") if dir_doc else None))
 
     v2_overlays: list[WebOverlay] = []
     if dir_doc and dir_doc.get("global_overlays"):
@@ -500,6 +587,7 @@ def build_beat_synced_timeline(
         audio_start_offset_ms=0,
         mute_music_track_on_export=False,
         beat_map_path=saved_bm_rel,
+        visual_glue=copy.deepcopy(dir_doc.get("visual_glue")) if (dir_doc and dir_doc.get("visual_glue")) else None,
     )
     total_dur = tl_tmp.total_duration_sec
 
