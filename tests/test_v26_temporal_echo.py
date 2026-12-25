@@ -48,7 +48,7 @@ def _make_moving_neon_mp4(path: Path, w: int = 360, h: int = 640, fps: int = 30,
 
 
 def test_frame_echo_render_and_cache_v5(tmp_path: Path) -> None:
-    assert __version__ == "2.7.0"
+    assert __version__ == "2.7.1"
     proj = tmp_path / "proj"
     w, h = 360, 640
     _make_moving_neon_mp4(proj / "raw" / "neon.mp4", w=w, h=h)

@@ -171,3 +171,88 @@ def test_universal_ig_2026_safe_zones_and_split_2v_qa(tmp_path: Path):
     )
     qa_good = validate_timeline_qa(tl_good, idx, tmp_path, check_music_silence=False, safe_zone_profile="universal_ig_2026")
     assert qa_good.ok and not any(i.code in ("split_9x16_divider_risk", "split_2v_anchor_edge") for i in qa_good.issues)
+
+
+def test_blender_3d_ease_cutstudio_qa_and_otio_fcpxml(tmp_path: Path):
+    from cutstudio.exporters import export_fcpxml, export_otio
+    from cutstudio.schema import FrameEchoConfig, Marker, StutterEvent
+
+    # 1. EASE v2.0 blender_3d validation + RFC 6902 dry-run patch
+    v2 = {
+        "direction_version": "2.0",
+        "film_id": "cut_blender_test",
+        "aspect": "9:16",
+        "fps": 30,
+        "acts": [{"id": "a1", "segment_range": [0, 1]}],
+        "events": {
+            "b01": {"act_id": "a1", "blender_3d": {"template": "style_atome_stage", "z_band": "full_clip", "max_batch_frames": 60}},
+        },
+        "event_order": ["b01"],
+    }
+    patched = apply_direction_patch(
+        v2,
+        [{"op": "replace", "path": "/events/b01/blender_3d/max_batch_frames", "value": 48}],
+        dry_run=True,
+        validate=True,
+    )
+    assert patched["ok"] and patched["direction"]["events"]["b01"]["blender_3d"]["max_batch_frames"] == 48
+
+    # 2. CutStudio timeline mixing Blender 3D clip with StutterEvent, whip_left, FrameEchoConfig + Markers -> QA + OTIO + FCPXML
+    clip_file = tmp_path / "blender_stage.mp4"
+    clip_file.write_bytes(b"stub_bt709")
+    idx = ClipsIndex(
+        generated_at="2026-12-25T00:00:00Z",
+        clips=[
+            ClipEntry(
+                clip_id="blender_stage",
+                media_type="video",
+                source_path="blender_stage.mp4",
+                duration_sec=2.0,
+                width=1080,
+                height=1920,
+                display_width=1080,
+                display_height=1920,
+                orientation="vertical",
+                fps=30.0,
+                avg_fps=30.0,
+            )
+        ],
+    )
+    tl = Timeline(
+        name="blender_mix_v271",
+        fps=30.0,
+        aspect_ratio="9:16",
+        width=1080,
+        height=1920,
+        v1_segments=[
+            VideoSegment(
+                id="bseg_01",
+                clip_id="blender_stage",
+                in_sec=0.0,
+                out_sec=1.0,
+                stutter_events=[StutterEvent(at_sec=0.25, window_frames=3, repeats=3)],
+                frame_echo=FrameEchoConfig(frames=4, decay=0.65, blend_mode="screen"),
+            ),
+            VideoSegment(
+                id="bseg_02",
+                clip_id="blender_stage",
+                in_sec=0.5,
+                out_sec=1.5,
+                transition_in="whip_left",
+                transition_duration_sec=0.14,
+            ),
+        ],
+        markers=[Marker(id="m1", time_sec=0.5, label="Blender Beat Hit", kind="beat", color="#FF3B30")],
+    )
+    qa = validate_timeline_qa(tl, idx, tmp_path, check_music_silence=False, safe_zone_profile="universal_ig_2026")
+    assert qa.ok
+
+    otio_p = tmp_path / "blender_mix.otio"
+    fcpxml_p = tmp_path / "blender_mix.fcpxml"
+    export_otio(tl, idx, tmp_path, otio_p)
+    export_fcpxml(tl, idx, tmp_path, fcpxml_p)
+    otio_txt = otio_p.read_text(encoding="utf-8")
+    fcpxml_txt = fcpxml_p.read_text(encoding="utf-8")
+    assert "Blender Beat Hit" in otio_txt and "blender_stage" in otio_txt
+    assert "Blender Beat Hit" in fcpxml_txt and "blender_stage" in fcpxml_txt
+
