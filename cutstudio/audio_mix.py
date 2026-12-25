@@ -6,11 +6,32 @@ import math
 import wave
 from pathlib import Path
 
+from typing import Any
+
 import numpy as np
 
 from cutstudio.schema import Timeline, VolumeKeyframe, quantize_to_fps
 
 SFX_PRESETS = ("pop", "whoosh", "thud", "slam", "ding", "spark", "click")
+
+
+def sidechain_compress_params(
+    threshold_db: float = -28.0,
+    reduction_db: float = -12.0,
+    attack_ms: float = 80.0,
+    release_ms: float = 450.0,
+) -> dict[str, Any]:
+    """Kalibrerede FFmpeg `sidechaincompress`-parametre for automatisk musik-ducking under tale/ambient."""
+    thr = min(0.999, max(0.000977, 10.0 ** (float(threshold_db) / 20.0)))
+    ratio = max(2.0, min(20.0, 1.0 + abs(float(reduction_db)) / 0.75))
+    return {
+        "threshold": round(thr, 6),
+        "ratio": round(ratio, 3),
+        "attack": round(max(1.0, float(attack_ms)), 2),
+        "release": round(max(10.0, float(release_ms)), 2),
+        "knee": 2.828,
+        "detection": "rms",
+    }
 
 
 def synth_sfx_wav(preset: str, out_path: Path, sample_rate: int = 48000) -> Path:

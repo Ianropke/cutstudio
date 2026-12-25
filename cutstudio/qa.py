@@ -268,7 +268,12 @@ def validate_timeline_qa(
     for ov in timeline.v2_overlays:
         eff_safe_box = ov.safe_box
         if eff_safe_box is None and timeline.aspect_ratio == "9:16" and safe_zone_profile == "universal_ig_2026":
-            eff_safe_box = [ig26_box["x_min"], ig26_box["y_min"], ig26_box["x_max"], ig26_box["y_max"]]
+            eff_safe_box = [
+                int(round(ig26_box["x_min"] * timeline.width)),
+                int(round(ig26_box["y_min"] * timeline.height)),
+                int(round(ig26_box["x_max"] * timeline.width)),
+                int(round(ig26_box["y_max"] * timeline.height)),
+            ]
         ov_issues = probe_web_overlay_qa(
             template_ref=ov.template,
             width=timeline.width,

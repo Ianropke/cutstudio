@@ -16,7 +16,7 @@ from typing import Any, Callable
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from cutstudio.audio_mix import synth_sfx_wav
+from cutstudio.audio_mix import sidechain_compress_params, synth_sfx_wav
 from cutstudio.cache import SegmentCache, compute_segment_cache_key
 from cutstudio.direction import normalize_render_profile, resolve_render_target
 from cutstudio.inspect import resolve_project_path
@@ -1445,7 +1445,7 @@ def render_timeline(
         v1_merged = merge_v1_segments(resolved_seg_files, layout, eff_fps, tmp / "v1_merged.mp4", render_profile=eff_profile)
 
         # 2. Udtræk kildelyd med J/L-cut offsets + A1 VO / A2 SFX / A3 Musik
-        audio_tracks: list[tuple[Path, float, float, float, float, float, str | None]] = []
+        audio_tracks: list[tuple[Path, float, float, float, float, float, str | None, str]] = []
         for idx_i, item in enumerate(layout):
             seg = item["segment"]
             clip = clips_map[seg.clip_id]
@@ -1466,7 +1466,7 @@ def render_timeline(
                         ],
                         check=True,
                     )
-                    audio_tracks.append((wav_out, a_tl_start, seg.audio_gain_db, 0.02, 0.02, a_src_dur / seg.speed, None))
+                    audio_tracks.append((wav_out, a_tl_start, seg.audio_gain_db, 0.02, 0.02, a_src_dur / seg.speed, None, "ambient"))
 
         eff_mute_music = (
             timeline.mute_music_track_on_export
@@ -1486,17 +1486,24 @@ def render_timeline(
         music_cutoff = max(0.0, total_dur - eff_silent_tail_sec) if eff_silent_tail_sec > 0.0 else None
 
         has_vo = bool(timeline.a1_voiceover)
+        duck_cfg = getattr(timeline, "ducking_config", None)
+        sc_duck_active = (
+            isinstance(duck_cfg, dict)
+            and bool(duck_cfg.get("enabled", True))
+            and not any(m.volume_keyframes for m in timeline.a3_music)
+        )
         audio_cache_dir = project_root / ".audio_cache"
         extra_groups = [
-            ("vo", timeline.a1_voiceover, 0.0),
-            ("sfx", timeline.a2_sfx, 0.0),
+            ("vo", timeline.a1_voiceover, 0.0, "vo"),
+            ("sfx", timeline.a2_sfx, 0.0, "sfx"),
             (
                 "music",
                 [] if eff_mute_music else timeline.a3_music,
-                timeline.auto_duck_music_db if has_vo and not any(m.volume_keyframes for m in timeline.a3_music) else 0.0,
+                0.0 if sc_duck_active else (timeline.auto_duck_music_db if has_vo and not any(m.volume_keyframes for m in timeline.a3_music) else 0.0),
+                "music",
             ),
         ]
-        for prefix, clips_group, duck_db in extra_groups:
+        for prefix, clips_group, duck_db, role_tag in extra_groups:
             for i, aclip in enumerate(clips_group):
                 eff_in = aclip.in_sec + (eff_audio_offset_sec if prefix == "music" else 0.0)
                 a_dur_sec = (
@@ -1535,6 +1542,7 @@ def render_timeline(
                         eff_fade_out,
                         a_dur_sec,
                         build_volume_keyframes_filter(aclip.volume_keyframes),
+                        role_tag,
                     )
                 )
 
@@ -1635,11 +1643,14 @@ def render_timeline(
             base_a_idx = input_idx
             input_idx += 1
             mix_labels = [f"[{base_a_idx}:a]"]
+            mus_labels: list[str] = []
+            sc_trig_labels: list[str] = []
+            other_labels: list[str] = [f"[{base_a_idx}:a]"]
 
-            for a_idx, (wav_p, start_sec, gain_db, fade_in, fade_out, dur_sec, kf_filter) in enumerate(audio_tracks):
+            for a_idx, (wav_p, start_sec, gain_db, fade_in, fade_out, dur_sec, kf_filter, role_tag) in enumerate(audio_tracks):
                 cmd += ["-i", str(wav_p)]
                 delay_ms = max(0, int(round(start_sec * 1000)))
-                chain = [f"volume={gain_db:.2f}dB"]
+                chain = [f"aformat=sample_rates=48000:channel_layouts=stereo", f"volume={gain_db:.2f}dB"]
                 if kf_filter:
                     chain.append(kf_filter)
                 if fade_in > 0:
@@ -1651,11 +1662,56 @@ def render_timeline(
                 lbl = f"[a_tr_{a_idx}]"
                 filter_parts.append(f"[{input_idx}:a]{','.join(chain)}{lbl}")
                 mix_labels.append(lbl)
+                if role_tag == "music":
+                    mus_labels.append(lbl)
+                elif role_tag in ("vo", "ambient"):
+                    sc_trig_labels.append(lbl)
+                else:
+                    other_labels.append(lbl)
                 input_idx += 1
 
             eff_lufs = target_lufs if target_lufs is not None else timeline.target_lufs
             use_loudnorm = eff_lufs is not None and has_filter("loudnorm")
-            if len(mix_labels) == 1:
+            if sc_duck_active and mus_labels and sc_trig_labels:
+                sc_p = sidechain_compress_params(
+                    threshold_db=float(duck_cfg.get("threshold_db", -28.0)),
+                    reduction_db=float(duck_cfg.get("reduction_db", -12.0)),
+                    attack_ms=float(duck_cfg.get("attack_ms", 80.0)),
+                    release_ms=float(duck_cfg.get("release_ms", 450.0)),
+                )
+                if len(mus_labels) == 1:
+                    filter_parts.append(
+                        f"{mus_labels[0]}aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f}[mus]"
+                    )
+                else:
+                    filter_parts.append(
+                        f"{''.join(mus_labels)}amix=inputs={len(mus_labels)}:duration=longest:normalize=0,"
+                        f"aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f}[mus]"
+                    )
+                if len(sc_trig_labels) == 1:
+                    filter_parts.append(
+                        f"{sc_trig_labels[0]}aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f}[sc_raw]"
+                    )
+                else:
+                    filter_parts.append(
+                        f"{''.join(sc_trig_labels)}amix=inputs={len(sc_trig_labels)}:duration=longest:normalize=0,"
+                        f"aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f}[sc_raw]"
+                    )
+                filter_parts.append("[sc_raw]asplit=2[sc_key][sc_mix]")
+                filter_parts.append(
+                    f"[mus][sc_key]sidechaincompress=threshold={sc_p['threshold']:.6f}:ratio={sc_p['ratio']:.3f}"
+                    f":attack={sc_p['attack']:.2f}:release={sc_p['release']:.2f}:knee={sc_p['knee']:.3f}:detection={sc_p['detection']}[mus_ducked]"
+                )
+                final_inputs = ["[mus_ducked]", "[sc_mix]", *other_labels]
+                if use_loudnorm:
+                    filter_parts.append(
+                        f"{''.join(final_inputs)}amix=inputs={len(final_inputs)}:duration=first:normalize=0,loudnorm=I={eff_lufs:.1f}:TP=-1.5:LRA=11,alimiter=limit=0.95[a_out]"
+                    )
+                else:
+                    filter_parts.append(
+                        f"{''.join(final_inputs)}amix=inputs={len(final_inputs)}:duration=first:normalize=0,alimiter=limit=0.95[a_out]"
+                    )
+            elif len(mix_labels) == 1:
                 if use_loudnorm:
                     filter_parts.append(f"{mix_labels[0]}loudnorm=I={eff_lufs:.1f}:TP=-1.5:LRA=11,alimiter=limit=0.95[a_out]")
                 else:

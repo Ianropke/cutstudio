@@ -102,15 +102,18 @@ def _parse_fps_str(r_frame_rate: str | None, fallback: float = 30.0) -> float:
 
 
 def plan_reel_segments(
-    beat_map: dict[str, Any],
+    beat_map: dict[str, Any] | None,
     clip_entries: list[dict[str, Any]],
     *,
     fps: int = 30,
     default_handle_pre_sec: float = 0.25,
     layout_mode: str = "fill",
     clip_order: list[str] | None = None,
+    dir_keep_ambient: bool = False,
+    ambient_gain_db: float = -8.0,
+    pacing_mode: str = "beat_synced",
 ) -> list[VideoSegment]:
-    """Omsæt beat_map.segments til beat-låste VideoSegmenter med handle-forbrug og nul akkumuleret xfade-drift."""
+    """Omsæt beat_map.segments (eller scene_timed sekvens) til VideoSegmenter med handle-forbrug og nul akkumuleret drift."""
     if not clip_entries:
         raise ValueError("Ingen klip angivet til plan_reel_segments.")
 
@@ -123,7 +126,28 @@ def plan_reel_segments(
     if not ordered_clips:
         ordered_clips = list(clip_entries)
 
-    bsegs = list(beat_map["segments"])
+    bm_dict = beat_map if isinstance(beat_map, dict) else {}
+    bsegs = list(bm_dict.get("segments") or [])
+    if not bsegs:
+        cur_t = 0.0
+        bsegs = []
+        for idx_c, ent in enumerate(ordered_clips):
+            if ent.get("target_duration_sec") is not None:
+                d_s = max(0.3, float(ent["target_duration_sec"]))
+            elif ent.get("target_duration_ms") is not None:
+                d_s = max(0.3, float(ent["target_duration_ms"]) / 1000.0)
+            elif ent.get("trim_end_sec") is not None:
+                d_s = max(0.3, float(ent["trim_end_sec"]) - float(ent.get("trim_start_sec", 0.0) or 0.0))
+            else:
+                d_s = max(0.3, float(ent.get("duration_sec") or 3.0))
+            bsegs.append({
+                "start_sec": round(cur_t, 4),
+                "end_sec": round(cur_t + d_s, 4),
+                "energy_tier": "rising",
+                "section_label": f"scene_{idx_c + 1:02d}",
+                "recommended_transition": "cut",
+            })
+            cur_t += d_s
     v1_segments: list[VideoSegment] = []
     prev_dur = 0.0
 
@@ -136,6 +160,11 @@ def plan_reel_segments(
 
         t_start = quantize_to_fps(float(bseg.get("start_sec", 0.0)), fps)
         t_end = quantize_to_fps(float(bseg.get("end_sec", t_start + 1.0)), fps)
+        if pacing_mode == "scene_timed":
+            if entry.get("target_duration_sec") is not None:
+                t_end = t_start + float(entry["target_duration_sec"])
+            elif entry.get("target_duration_ms") is not None:
+                t_end = t_start + float(entry["target_duration_ms"]) / 1000.0
         active_dur = quantize_to_fps(max(4.0 / fps, t_end - t_start), fps)
 
         tier = str(bseg.get("energy_tier") or "rising")
@@ -224,7 +253,7 @@ def plan_reel_segments(
 
         cut_fx = dict(entry.get("cut_fx") or {})
         stutter_objs: list[StutterEvent] = []
-        seg_beats = [float(b) for b in (beat_map.get("beats_sec") or []) if t_start - 0.02 <= float(b) < t_end - 0.05]
+        seg_beats = [float(b) for b in (bm_dict.get("beats_sec") or []) if t_start - 0.02 <= float(b) < t_end - 0.05]
         for st_cfg in cut_fx.get("stutter_events") or []:
             if not isinstance(st_cfg, dict):
                 continue
@@ -274,7 +303,8 @@ def plan_reel_segments(
             frame_echo=frame_echo_obj,
             source_type=str(entry.get("source_type") or ("photo" if is_image else "video")),  # type: ignore[arg-type]
             overlay_layers=list(entry.get("overlay_layers") or []),
-            use_source_audio=bool(entry.get("keep_source_audio", False)),
+            use_source_audio=bool(entry.get("keep_source_audio") or dir_keep_ambient),
+            audio_gain_db=float(entry.get("ambient_gain_db", ambient_gain_db)),
             transition_in=trans_in,  # type: ignore[arg-type]
             transition_duration_sec=max(0.06, round(eff_ov if eff_ov > 0 else 0.24, 4)),
             note=seg_note,
@@ -379,16 +409,6 @@ def build_beat_synced_timeline(
     root = store.resolve_project_root(pid)
     fps_val = validate_fps(fps, default=30)
 
-    if beat_map is not None:
-        bmap = load_beat_map(beat_map)
-    elif beat_map_path is not None:
-        bp = Path(beat_map_path)
-        if not bp.is_absolute():
-            bp = root / bp
-        bmap = load_beat_map(bp)
-    else:
-        raise ValueError("Angiv enten beat_map eller beat_map_path.")
-
     dir_doc: dict[str, Any] | None = None
     if direction is not None:
         dir_doc = validate_direction(direction)
@@ -397,6 +417,25 @@ def build_beat_synced_timeline(
         if not dp.is_absolute():
             dp = root / dp
         dir_doc = validate_direction(dp)
+
+    eff_pacing = str(dir_doc.get("pacing_mode") or "beat_synced") if dir_doc else "beat_synced"
+    has_shot_durs = bool(
+        dir_doc
+        and any(sh.get("duration_sec") is not None or sh.get("duration_ms") is not None for sh in (dir_doc.get("shots") or []))
+    )
+
+    bmap: dict[str, Any] = {}
+    if beat_map is not None:
+        bmap = load_beat_map(beat_map) if beat_map.get("segments") else dict(beat_map)
+    elif beat_map_path is not None:
+        bp = Path(beat_map_path)
+        if not bp.is_absolute():
+            bp = root / bp
+        bmap = load_beat_map(bp)
+    elif eff_pacing == "scene_timed" or has_shot_durs:
+        bmap = {}
+    else:
+        raise ValueError("Angiv enten beat_map eller beat_map_path.")
 
     eff_profile = normalize_render_profile(render_profile or (dir_doc.get("render_profile") if dir_doc else None))
 
@@ -476,6 +515,8 @@ def build_beat_synced_timeline(
                         "trim_end_sec": sh.get("trim_end_sec"),
                         "keep_source_audio": bool(sh.get("keep_source_audio", False)),
                         "overlay_layers": list(sh.get("overlay_layers") or []),
+                        **({"target_duration_sec": float(sh["duration_sec"])} if sh.get("duration_sec") is not None else {}),
+                        **({"target_duration_ms": float(sh["duration_ms"])} if sh.get("duration_ms") is not None else {}),
                     })
                 idx.clips = list(cmap.values())
                 idx.generated_at = dt.datetime.now(dt.timezone.utc).isoformat()
@@ -498,11 +539,19 @@ def build_beat_synced_timeline(
                             base_e["keep_source_audio"] = bool(sh["keep_source_audio"])
                         if sh.get("overlay_layers"):
                             base_e["overlay_layers"] = list(sh["overlay_layers"])
+                        if sh.get("duration_sec") is not None:
+                            base_e["target_duration_sec"] = float(sh["duration_sec"])
+                        if sh.get("duration_ms") is not None:
+                            base_e["target_duration_ms"] = float(sh["duration_ms"])
                     annotated.append(base_e)
                 clip_entries = annotated
 
     if not clip_entries:
         raise ValueError("Ingen klip fundet til beat-synced tidslinje.")
+
+    amix_cfg = dir_doc.get("audio_mix") if (dir_doc and isinstance(dir_doc.get("audio_mix"), dict)) else None
+    dir_keep_ambient = bool(amix_cfg.get("keep_clip_ambient", False)) if amix_cfg else False
+    ambient_gain_db = float(amix_cfg.get("ambient_gain_db", -8.0)) if amix_cfg else -8.0
 
     v1_segments = plan_reel_segments(
         bmap,
@@ -511,6 +560,9 @@ def build_beat_synced_timeline(
         default_handle_pre_sec=handle_pre_sec,
         layout_mode=layout_mode,
         clip_order=clip_ids if (cel_manifest_path is None and clip_ids and not (dir_doc and dir_doc.get("shots"))) else None,
+        dir_keep_ambient=dir_keep_ambient,
+        ambient_gain_db=ambient_gain_db,
+        pacing_mode=eff_pacing,
     )
 
     # Markers: downbeats, section transitions og Instagram sync landmark
@@ -573,10 +625,15 @@ def build_beat_synced_timeline(
             saved_bm_rel = str(bp_abs.resolve())
 
     w, h = aspect_dimensions(aspect)
+    tl_desc = (
+        f"Scene-timed Reel ({tid})"
+        if eff_pacing == "scene_timed"
+        else f"Beat-synced Instagram Reel ({bmap.get('bpm')} BPM)"
+    )
     tl_tmp = Timeline(
         name=tid,
         version="v01",
-        description=f"Beat-synced Instagram Reel ({bmap.get('bpm')} BPM)",
+        description=tl_desc,
         fps=float(fps_val),
         aspect_ratio=aspect,  # type: ignore[arg-type]
         width=w,
@@ -588,10 +645,40 @@ def build_beat_synced_timeline(
         mute_music_track_on_export=False,
         beat_map_path=saved_bm_rel,
         visual_glue=copy.deepcopy(dir_doc.get("visual_glue")) if (dir_doc and dir_doc.get("visual_glue")) else None,
+        ducking_config=copy.deepcopy(amix_cfg.get("ducking")) if (amix_cfg and isinstance(amix_cfg.get("ducking"), dict)) else None,
     )
     total_dur = tl_tmp.total_duration_sec
 
-    if eff_audio_src:
+    a1_voiceover: list[AudioClip] = []
+    if amix_cfg and isinstance(amix_cfg.get("voiceover_track"), dict) and amix_cfg["voiceover_track"].get("path"):
+        voc = amix_cfg["voiceover_track"]
+        a1_voiceover.append(AudioClip(
+            id="dir_voiceover",
+            source_path=str(voc["path"]),
+            timeline_start_sec=max(0.0, float(voc.get("start_sec", 0.0) or 0.0)),
+            in_sec=0.0,
+            out_sec=None,
+            gain_db=float(voc.get("volume_db", 0.0) if voc.get("volume_db") is not None else 0.0),
+            fade_in_sec=max(0.0, float(voc.get("fade_in_sec", 0.05) or 0.0)),
+            fade_out_sec=max(0.0, float(voc.get("fade_out_sec", 0.1) or 0.0)),
+            note="Direction voiceover_track",
+        ))
+
+    if amix_cfg and isinstance(amix_cfg.get("music_track"), dict) and amix_cfg["music_track"].get("path"):
+        mc = amix_cfg["music_track"]
+        m_in = max(0.0, float(mc.get("in_sec", 0.0) or 0.0))
+        a3_music.append(AudioClip(
+            id="dir_music",
+            source_path=str(mc["path"]),
+            timeline_start_sec=0.0,
+            in_sec=round(m_in, 4),
+            out_sec=round(m_in + total_dur, 4),
+            gain_db=float(mc.get("volume_db", -6.0) if mc.get("volume_db") is not None else -6.0),
+            fade_in_sec=max(0.0, float(mc.get("fade_in_sec", 0.5) or 0.0)),
+            fade_out_sec=max(0.0, float(mc.get("fade_out_sec", 1.0) or 0.0)),
+            note="Direction music_track",
+        ))
+    elif eff_audio_src:
         a3_music.append(AudioClip(
             id="guide_music",
             source_path=eff_audio_src,
@@ -604,7 +691,39 @@ def build_beat_synced_timeline(
             note="Guide-track til beat-sync QA (fjernes i instagram_lydloes.mp4)",
         ))
 
-    tl = tl_tmp.model_copy(update={"a3_music": a3_music})
+    tl = tl_tmp.model_copy(update={"a1_voiceover": a1_voiceover, "a3_music": a3_music})
+    if dir_doc and dir_doc.get("shots"):
+        seg_layout = tl.computed_v1_layout()
+        extra_ov: list[WebOverlay] = list(tl.v2_overlays)
+        for si, sh in enumerate(dir_doc["shots"]):
+            if si >= len(seg_layout):
+                break
+            tl_s0 = float(seg_layout[si]["timeline_start"])
+            tl_dur = float(seg_layout[si]["timeline_duration"])
+            for oi, wov in enumerate(sh.get("web_overlays") or []):
+                if not isinstance(wov, dict) or not wov.get("template"):
+                    continue
+                ov_rs = 1 if eff_profile == "proxy" else max(1, min(2, int(wov.get("render_scale", wov.get("renderScale", 2)) or 2)))
+                in_s = float(wov["start_sec"]) if wov.get("start_sec") is not None else (float(wov.get("in_ms", 0.0) or 0.0) / 1000.0)
+                if wov.get("duration_sec") is not None:
+                    d_s = max(0.1, float(wov["duration_sec"]))
+                elif wov.get("out_ms") is not None:
+                    d_s = max(0.1, (float(wov["out_ms"]) - float(wov.get("in_ms", 0.0) or 0.0)) / 1000.0)
+                else:
+                    d_s = max(0.1, tl_dur - in_s)
+                extra_ov.append(WebOverlay(
+                    id=str(wov.get("id") or f"shot_{si + 1:02d}_ov_{oi + 1:02d}"),
+                    start_sec=round(max(0.0, tl_s0 + in_s), 4),
+                    duration_sec=round(d_s, 4),
+                    template=str(wov["template"]),
+                    props=dict(wov.get("props") or {}),
+                    opacity=max(0.0, min(1.0, float(wov.get("opacity", 1.0)))),
+                    role=str(wov.get("role") or "overlay"),
+                    require_non_empty=bool(wov.get("require_non_empty", True)),
+                    render_scale=ov_rs,  # type: ignore[arg-type]
+                ))
+        if len(extra_ov) != len(tl.v2_overlays):
+            tl = tl.model_copy(update={"v2_overlays": extra_ov})
     store.save_timeline(pid, tid, tl)
     idx_final = store.load_index(pid)
     qa = validate_timeline_qa(tl, idx_final, root, timeline_id=tid, check_music_silence=False)
@@ -619,6 +738,7 @@ def build_beat_synced_timeline(
         "height": h,
         "fps": fps_val,
         "renderProfile": eff_profile,
+        "pacingMode": eff_pacing,
         "bpm": bmap.get("bpm"),
         "segmentCount": len(v1_segments),
         "totalDurationSec": round(total_dur, 4),
@@ -641,8 +761,9 @@ def export_dual_reel(
     workers: int = 2,
     beat_map: dict[str, Any] | None = None,
     render_profile: str = "master",
+    dual_export: bool = True,
 ) -> dict[str, Any]:
-    """Eksportér altid både preview_med_lyd.mp4 (guide-track) og instagram_lydloes.mp4 (-c:v copy -an)."""
+    """Eksportér preview_med_lyd.mp4 (+ valgfri instagram_lydloes.mp4 via -c:v copy -an når dual_export=True)."""
     eff_profile = normalize_render_profile(render_profile)
     pid = slugify(project_id)
     tid = slugify(timeline_id)
@@ -655,9 +776,10 @@ def export_dual_reel(
         base_out = safe_subpath(root, str(base_out))
     base_out.mkdir(parents=True, exist_ok=True)
     preview_mp4 = base_out / preview_name
-    silent_mp4 = base_out / silent_name
+    silent_mp4 = (base_out / silent_name) if dual_export else None
     store.assert_writable(pid, preview_mp4, is_edit=False)
-    store.assert_writable(pid, silent_mp4, is_edit=False)
+    if silent_mp4 is not None:
+        store.assert_writable(pid, silent_mp4, is_edit=False)
 
     res = render_timeline(
         tl,
@@ -667,7 +789,7 @@ def export_dual_reel(
         use_originals=use_originals,
         use_cache=use_cache,
         workers=workers,
-        dual_export=True,
+        dual_export=bool(dual_export),
         silent_out_mp4=silent_mp4,
         render_profile=eff_profile,
     )
@@ -677,10 +799,13 @@ def export_dual_reel(
     return {
         "ok": True,
         "renderProfile": eff_profile,
+        "dualExport": bool(dual_export),
+        "previewMp4": str(preview_mp4),
+        "silentMp4": str(silent_mp4) if silent_mp4 is not None else None,
         "preview_mp4": str(preview_mp4),
-        "silent_mp4": str(silent_mp4),
+        "silent_mp4": str(silent_mp4) if silent_mp4 is not None else None,
         "preview_streams": probe_media_streams(preview_mp4),
-        "silent_streams": probe_media_streams(silent_mp4),
+        "silent_streams": probe_media_streams(silent_mp4) if silent_mp4 is not None else None,
         "render": res.model_dump(),
         "instagram_sync_guide": res.instagram_sync_guide,
     }

@@ -324,6 +324,7 @@ class Timeline(BaseModel):
     planned_silent_tail_sec: float = Field(default=0.0, ge=0.0)
     beat_map_path: str | None = None
     visual_glue: dict[str, Any] | None = None
+    ducking_config: dict[str, Any] | None = None
 
     @field_validator("fps")
     @classmethod
