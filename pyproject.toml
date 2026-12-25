@@ -1,6 +1,6 @@
 [project]
 name = "cutstudio"
-version = "2.6.0"
+version = "2.7.0"
 description = "Lokal-først, agent-først videoredigeringsapp med MCP, segment-cache, beat-analyse og hybrid browser-studie"
 readme = "README.md"
 requires-python = ">=3.11"
