@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from cutstudio.beats import detect_leading_silence
 from cutstudio.inspect import resolve_project_path
@@ -15,6 +16,81 @@ from cutstudio.schema import (
 )
 from cutstudio.web_overlay import probe_web_overlay_qa
 
+# Instagram 2026 Universal Safe Zones (Reels UI + 4:5 feed + 3:4 profile grid intersection, 1080x1920)
+SAFE_ZONE_PROFILES: dict[str, dict[str, Any]] = {
+    "instagram_9x16": {
+        "name": "instagram_9x16",
+        "universal_box": {"x_min": 0.04, "x_max": 0.90, "y_min": 0.12, "y_max": 0.80},
+        "primary_text_y": (0.45, 0.75),
+        "opening_hook_y_min": 0.14,
+    },
+    "universal_ig_2026": {
+        "name": "universal_ig_2026",
+        # x in [60, 950] px / 1080 (clears right 130 px action column), y in [285, 1500] px / 1920
+        "universal_box": {"x_min": 0.056, "x_max": 0.880, "y_min": 0.148, "y_max": 0.781},
+        "universal_box_px_1080x1920": {"x_min": 60, "x_max": 950, "y_min": 285, "y_max": 1500},
+        # Primary subtitle / lyrics band: y in [1050, 1350] px / 1920
+        "primary_text_y": (0.547, 0.703),
+        "primary_text_y_px_1920": (1050, 1350),
+        # Opening hooks: y >= 300 px / 1920
+        "opening_hook_y_min": 0.156,
+        "opening_hook_y_min_px_1920": 300,
+    },
+}
+
+
+def check_universal_ig_2026_box(
+    bbox_norm: tuple[float, float, float, float] | list[float],
+    *,
+    role: str = "overlay",
+) -> list[dict[str, Any]]:
+    """Validate a normalized [x0, y0, x1, y1] bounding box against the universal_ig_2026 profile."""
+    if not bbox_norm or len(bbox_norm) != 4:
+        return []
+    x0, y0, x1, y1 = [float(v) for v in bbox_norm]
+    prof = SAFE_ZONE_PROFILES["universal_ig_2026"]
+    ub = prof["universal_box"]
+    out: list[dict[str, Any]] = []
+    if x0 < ub["x_min"] - 0.004 or x1 > ub["x_max"] + 0.004:
+        out.append({
+            "severity": "warning",
+            "code": "universal_ig_2026_x_overflow",
+            "message": (
+                f"Element ({role}) x=[{x0:.3f}, {x1:.3f}] overskrider universal_ig_2026 sikkerhedsbånd "
+                f"[{ub['x_min']:.3f}, {ub['x_max']:.3f}] (60–950 px; risiko for højre 130 px knapkolonne)."
+            ),
+        })
+    if y0 < ub["y_min"] - 0.004 or y1 > ub["y_max"] + 0.004:
+        out.append({
+            "severity": "warning",
+            "code": "universal_ig_2026_y_overflow",
+            "message": (
+                f"Element ({role}) y=[{y0:.3f}, {y1:.3f}] overskrider universal_ig_2026 sikkerhedsbånd "
+                f"[{ub['y_min']:.3f}, {ub['y_max']:.3f}] (285–1500 px; Reels/4:5/3:4 crop-risiko)."
+            ),
+        })
+    r_low = str(role or "").strip().lower()
+    if r_low in ("lyrics", "subtitle", "subtitles", "caption"):
+        ty0, ty1 = prof["primary_text_y"]
+        if y0 < ty0 - 0.02 or y1 > ty1 + 0.02:
+            out.append({
+                "severity": "warning",
+                "code": "universal_ig_2026_text_band",
+                "message": (
+                    f"Undertekst/lyrics ({role}) y=[{y0:.3f}, {y1:.3f}] ligger uden for universal_ig_2026 "
+                    f"primær tekstzone [{ty0:.3f}, {ty1:.3f}] (1050–1350 px)."
+                ),
+            })
+    elif r_low in ("hook", "opening_hook", "title_hook"):
+        hy = float(prof["opening_hook_y_min"])
+        if y0 < hy - 0.004:
+            out.append({
+                "severity": "warning",
+                "code": "universal_ig_2026_hook_top",
+                "message": f"Åbnings-hook y0={y0:.3f} ligger over universal_ig_2026 top-grænse {hy:.3f} (300 px).",
+            })
+    return out
+
 
 def validate_timeline_qa(
     timeline: Timeline,
@@ -23,6 +99,7 @@ def validate_timeline_qa(
     timeline_id: str | None = None,
     sibling_timeline: Timeline | None = None,
     check_music_silence: bool = True,
+    safe_zone_profile: str = "instagram_9x16",
 ) -> QAReport:
     """Kør fuld redaktionel & teknisk QA på tidslinjen (mangler, jump-cuts, Safe Zones, stilhed, lyd)."""
     issues: list[QAIssue] = []
@@ -104,6 +181,36 @@ def validate_timeline_qa(
                         time_sec=tl_start,
                     )
                 )
+
+        # 9:16 split_2v / split_2h safe-zone & divider warning (universal_ig_2026)
+        if timeline.aspect_ratio == "9:16" and seg.layout_mode in ("split_2h", "split_2v"):
+            if seg.layout_mode == "split_2h":
+                issues.append(
+                    QAIssue(
+                        severity="warning",
+                        code="split_9x16_divider_risk",
+                        message=(
+                            f"Segment '{seg.id}' bruger 50/50 lodret split ('split_2h') i 9:16 — "
+                            "risiko for at motiv klippes ved midterlinjen eller rammer højre 130 px IG-knapkolonne. "
+                            "Overvej stacked top/bund ('split_2v') i universal_ig_2026 sikkerhedsbåndet."
+                        ),
+                        target_id=seg.id,
+                        time_sec=tl_start,
+                    )
+                )
+            elif safe_zone_profile == "universal_ig_2026" and (seg.zoom_anchor_x < 0.15 or seg.zoom_anchor_x > 0.82):
+                issues.append(
+                    QAIssue(
+                        severity="warning",
+                        code="split_2v_anchor_edge",
+                        message=(
+                            f"Segment '{seg.id}' ('split_2v') har zoom_anchor_x={seg.zoom_anchor_x:.2f} nær safe-zone-kanten "
+                            "(anbefalet 0.15..0.82 i universal_ig_2026)."
+                        ),
+                        target_id=seg.id,
+                        time_sec=tl_start,
+                    )
+                )
         prev_seg = seg
         prev_time = tl_start
 
@@ -157,7 +264,11 @@ def validate_timeline_qa(
             )
 
     # 2b. V2 deterministiske HTML/SVG web overlays: manglende template, JS-fejl, tom alpha & Safe Zones
+    ig26_box = SAFE_ZONE_PROFILES["universal_ig_2026"]["universal_box"]
     for ov in timeline.v2_overlays:
+        eff_safe_box = ov.safe_box
+        if eff_safe_box is None and timeline.aspect_ratio == "9:16" and safe_zone_profile == "universal_ig_2026":
+            eff_safe_box = [ig26_box["x_min"], ig26_box["y_min"], ig26_box["x_max"], ig26_box["y_max"]]
         ov_issues = probe_web_overlay_qa(
             template_ref=ov.template,
             width=timeline.width,
@@ -168,7 +279,7 @@ def validate_timeline_qa(
             cache_dir=project_root / ".overlay_cache",
             aspect=timeline.aspect_ratio,
             role=ov.role,
-            safe_box=ov.safe_box,
+            safe_box=eff_safe_box,
             require_non_empty=ov.require_non_empty,
             base_dirs=[project_root],
             layer_id=ov.id,
