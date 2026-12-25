@@ -8,6 +8,7 @@ import os
 import shutil
 from pathlib import Path
 
+from cutstudio.direction import normalize_render_profile
 from cutstudio.inspect import resolve_project_path
 from cutstudio.schema import ClipEntry, Timeline, VideoSegment
 
@@ -27,6 +28,11 @@ def compute_segment_cache_key(
     clips_map: dict[str, ClipEntry],
     project_root: Path,
     use_originals: bool,
+    *,
+    render_profile: str = "master",
+    eff_w: int | None = None,
+    eff_h: int | None = None,
+    eff_fps: float | None = None,
 ) -> str:
     """Beregn deterministisk SHA-256 nøgle over alle visuelle input og parametre for ét V1-segment."""
     media_fp = ""
@@ -50,13 +56,15 @@ def compute_segment_cache_key(
         p_fp = _file_fingerprint(resolve_project_path(project_root, pc.source_path)) if pc else p.clip_id
         panel_fps.append({"panel": p.model_dump(), "fp": p_fp})
 
+    eff_prof = normalize_render_profile(render_profile)
     payload = {
-        "schema": "cutstudio_seg_v5_mv",
+        "schema": "cutstudio_seg_v6_profile",
+        "render_profile": eff_prof,
         "media_fp": media_fp,
         "lut_fp": lut_fp,
-        "w": timeline.width,
-        "h": timeline.height,
-        "fps": timeline.fps,
+        "w": int(eff_w or timeline.width),
+        "h": int(eff_h or timeline.height),
+        "fps": float(eff_fps or timeline.fps),
         "grain": timeline.film_grain,
         "default_stab": timeline.default_stabilize,
         "seg": {

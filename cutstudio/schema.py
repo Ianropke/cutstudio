@@ -251,6 +251,7 @@ class WebOverlay(BaseModel):
     role: str = "overlay"
     safe_box: list[int] | None = None
     require_non_empty: bool = True
+    render_scale: Literal[1, 2] = 2
 
 
 class VolumeKeyframe(BaseModel):
@@ -435,6 +436,10 @@ class RenderResult(BaseModel):
     audio_streams_preview: int | None = None
     audio_streams_silent: int | None = None
     instagram_sync_guide: dict | None = None
+    render_profile: Literal["proxy", "master"] = "master"
+    width: int | None = None
+    height: int | None = None
+    fps: float | None = None
 
 
 def validate_timeline_against_index(timeline: Timeline, index: ClipsIndex) -> list[str]:

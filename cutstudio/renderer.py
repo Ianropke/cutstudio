@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from cutstudio.audio_mix import synth_sfx_wav
 from cutstudio.cache import SegmentCache, compute_segment_cache_key
+from cutstudio.direction import normalize_render_profile, resolve_render_target
 from cutstudio.inspect import resolve_project_path
 from cutstudio.media_bin import get_ffmpeg_bin, get_ffprobe_bin, has_filter
 from cutstudio.schema import (
@@ -85,6 +86,45 @@ def _eval_zoom_ease(ease: str, u: float) -> float:
     return 2.0 * u * u if u < 0.5 else 1.0 - 2.0 * ((1.0 - u) ** 2)
 
 
+def _video_encode_args(render_profile: str = "master", bitrate: str = "8M") -> list[str]:
+    if normalize_render_profile(render_profile) == "proxy":
+        return ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p"]
+    return ["-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", bitrate, "-pix_fmt", "yuv420p"]
+
+
+def _scale_title_card_for_target(card: TitleCard, src_w: int, dst_w: int) -> TitleCard:
+    if dst_w == src_w or src_w <= 0:
+        return card
+    ratio = dst_w / float(src_w)
+    updates: dict[str, int] = {}
+    if card.title_size is not None:
+        updates["title_size"] = max(12, int(round(card.title_size * ratio)))
+    if card.subtitle_size is not None:
+        updates["subtitle_size"] = max(10, int(round(card.subtitle_size * ratio)))
+    return card.model_copy(update=updates) if updates else card
+
+
+def scale_web_overlay_safe_box(
+    safe_box: list[int] | None,
+    src_w: int,
+    src_h: int,
+    dst_w: int,
+    dst_h: int,
+) -> list[int] | None:
+    if not safe_box or len(safe_box) != 4:
+        return safe_box
+    if (dst_w, dst_h) == (src_w, src_h) or src_w <= 0 or src_h <= 0:
+        return list(safe_box)
+    sx = dst_w / float(src_w)
+    sy = dst_h / float(src_h)
+    return [
+        int(round(safe_box[0] * sx)),
+        int(round(safe_box[1] * sy)),
+        int(round(safe_box[2] * sx)),
+        int(round(safe_box[3] * sy)),
+    ]
+
+
 def _render_subpixel_zoom_pipe(
     dec_cmd: list[str],
     seg: VideoSegment,
@@ -93,6 +133,8 @@ def _render_subpixel_zoom_pipe(
     height: int,
     fps: float,
     seg_out: Path,
+    *,
+    render_profile: str = "master",
 ) -> None:
     """Frame-eksakt 2-vejs FFmpeg RGB24 pipe til sub-pixel eksponentiel zoom, beat-stutters og stepped FPS."""
     frame_bytes = width * height * 3
@@ -100,7 +142,7 @@ def _render_subpixel_zoom_pipe(
         get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", f"{fps:.3f}", "-i", "pipe:0",
         "-an", "-frames:v", str(n_frames),
-        "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M", "-pix_fmt", "yuv420p", str(seg_out),
+        *_video_encode_args(render_profile, "8M"), str(seg_out),
     ]
     z0 = max(1.0, float(seg.zoom_start))
     z1 = max(1.0, float(seg.zoom_end))
@@ -703,6 +745,8 @@ def stabilize_segment_video(
     smoothing: int,
     work_dir: Path,
     tag: str,
+    *,
+    render_profile: str = "master",
 ) -> Path:
     ffmpeg = get_ffmpeg_bin()
     raw_trim = work_dir / f"{tag}_raw.mp4"
@@ -713,7 +757,7 @@ def stabilize_segment_video(
         [
             ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
             "-ss", f"{in_sec:.4f}", "-t", f"{src_dur:.4f}", "-i", str(media_path),
-            "-an", "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "14M", "-pix_fmt", "yuv420p",
+            "-an", *_video_encode_args(render_profile, "14M"),
             str(raw_trim),
         ],
         check=True,
@@ -735,7 +779,7 @@ def stabilize_segment_video(
                 f"vidstabtransform=input={trf_file.as_posix()}:smoothing={smoothing}"
                 ":optzoom=1:zoomspeed=0.05:interpol=bicubic,unsharp=5:5:0.35:3:3:0.0,format=yuv420p"
             ),
-            "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "14M", "-pix_fmt", "yuv420p",
+            *_video_encode_args(render_profile, "14M"),
             str(stab_trim),
         ],
         check=True,
@@ -753,15 +797,23 @@ def render_multipanel_segment(
     look_filter: str,
     work_dir: Path,
     seg_out: Path,
+    *,
+    eff_w: int | None = None,
+    eff_h: int | None = None,
+    eff_fps: float | None = None,
+    render_profile: str = "master",
 ) -> None:
     panels = [
         {"clip_id": seg.clip_id, "in_sec": seg.in_sec, "speed": seg.speed, "crop": seg.crop, "stabilize": seg.stabilize, "smoothing": seg.stabilize_smoothing},
         *[{"clip_id": p.clip_id, "in_sec": p.in_sec, "speed": p.speed, "crop": p.crop, "stabilize": p.stabilize, "smoothing": p.stabilize_smoothing} for p in seg.companion_panels],
     ]
     n_panels = len(panels)
-    W, H = timeline.width, timeline.height
+    W = int(eff_w or timeline.width)
+    H = int(eff_h or timeline.height)
+    out_fps = float(eff_fps or timeline.fps)
+    eff_prof = normalize_render_profile(render_profile)
     lm = seg.layout_mode
-    gap = 14 if timeline.aspect_ratio == "9:16" else 24
+    gap = (7 if timeline.aspect_ratio == "9:16" else 12) if eff_prof == "proxy" else (14 if timeline.aspect_ratio == "9:16" else 24)
 
     # Compute exact (x, y, w, h) placement boxes supporting both 16:9 and 9:16 splits/grids
     boxes: list[tuple[int, int, int, int]] = []
@@ -800,7 +852,7 @@ def render_multipanel_segment(
     ff_bg = hex_to_ffmpeg_color(seg.bg_color)
     cmd: list[str] = [
         get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "lavfi", "-i", f"color=c={ff_bg}:s={W}x{H}:r={timeline.fps:.3f}:d={tl_dur:.4f}",
+        "-f", "lavfi", "-i", f"color=c={ff_bg}:s={W}x{H}:r={out_fps:.3f}:d={tl_dur:.4f}",
     ]
     filter_parts: list[str] = []
     cur_lbl = "[0:v]"
@@ -811,13 +863,13 @@ def render_multipanel_segment(
         clip = clips_map[p["clip_id"]]
         mpath = source_media_path(clip, project_root, use_originals, has_crop=p["crop"] is not None)
         if clip.media_type == "image":
-            cmd += ["-loop", "1", "-framerate", f"{timeline.fps:.3f}", "-t", f"{tl_dur:.4f}", "-i", str(mpath)]
+            cmd += ["-loop", "1", "-framerate", f"{out_fps:.3f}", "-t", f"{tl_dur:.4f}", "-i", str(mpath)]
             pts_expr = ""
         else:
             src_dur = max(0.08, tl_dur * p["speed"])
             do_stab = can_stab and (p["stabilize"] if p["stabilize"] is not None else timeline.default_stabilize)
             if do_stab:
-                stab_path = stabilize_segment_video(mpath, p["in_sec"], src_dur, p["smoothing"], work_dir, f"{seg.id}_p{i}")
+                stab_path = stabilize_segment_video(mpath, p["in_sec"], src_dur, p["smoothing"], work_dir, f"{seg.id}_p{i}", render_profile=eff_prof)
                 cmd += ["-i", str(stab_path)]
             else:
                 cmd += ["-ss", f"{p['in_sec']:.4f}", "-t", f"{src_dur:.4f}", "-i", str(mpath)]
@@ -827,7 +879,7 @@ def render_multipanel_segment(
         c_prefix = crop_filter_prefix(p["crop"])
         p_lbl = f"[pan_{i}]"
         filter_parts.append(
-            f"[{in_idx}:v]{c_prefix}{pts_expr}fps={timeline.fps:.3f},"
+            f"[{in_idx}:v]{c_prefix}{pts_expr}fps={out_fps:.3f},"
             f"scale={pw}:{ph}:force_original_aspect_ratio=increase,"
             f"crop={pw}:{ph},setsar=1{look_suffix}{p_lbl}"
         )
@@ -839,7 +891,7 @@ def render_multipanel_segment(
     cmd += [
         "-filter_complex", ";".join(filter_parts),
         "-map", "[vout]", "-an", "-t", f"{tl_dur:.4f}",
-        "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M", "-pix_fmt", "yuv420p", str(seg_out),
+        *_video_encode_args(eff_prof, "8M"), str(seg_out),
     ]
     subprocess.run(cmd, check=True)
 
@@ -855,14 +907,24 @@ def _render_single_v1_segment(
     can_stab: bool,
     work_dir: Path,
     seg_out: Path,
+    *,
+    eff_w: int | None = None,
+    eff_h: int | None = None,
+    eff_fps: float | None = None,
+    render_profile: str = "master",
 ) -> None:
     seg = item["segment"]
     clip = clips_map[seg.clip_id]
     tl_dur = item["timeline_duration"]
+    W = int(eff_w or timeline.width)
+    H = int(eff_h or timeline.height)
+    out_fps = float(eff_fps or timeline.fps)
+    eff_prof = normalize_render_profile(render_profile)
 
     if seg.layout_mode in ("diptych", "triptych", "split_2h", "split_2v", "grid_2x2") and seg.companion_panels:
         render_multipanel_segment(
-            seg, tl_dur, timeline, clips_map, project_root, use_originals, look_filter, work_dir, seg_out
+            seg, tl_dur, timeline, clips_map, project_root, use_originals, look_filter, work_dir, seg_out,
+            eff_w=W, eff_h=H, eff_fps=out_fps, render_profile=eff_prof,
         )
         return
 
@@ -876,8 +938,8 @@ def _render_single_v1_segment(
     )
     vf_layout = build_video_filter(
         seg.layout_mode,
-        timeline.width,
-        timeline.height,
+        W,
+        H,
         seg.bg_color,
         look_filter=look_filter,
         exposure_filter=exposure_filter_part(seg.gamma, seg.brightness),
@@ -886,23 +948,23 @@ def _render_single_v1_segment(
     r_prefix = rotate_filter_prefix(seg.rotate_deg)
     c_prefix = crop_filter_prefix(seg.crop)
 
-    n_frames = max(1, int(round(tl_dur * timeline.fps)))
+    n_frames = max(1, int(round(tl_dur * out_fps)))
     if clip.media_type == "image" and not seg.video_override:
         if use_subpixel_zoom:
-            vf = f"{r_prefix}{c_prefix}fps={timeline.fps:.3f},{vf_layout},tpad=stop_mode=clone:stop_duration=0.15,format=rgb24"
+            vf = f"{r_prefix}{c_prefix}fps={out_fps:.3f},{vf_layout},tpad=stop_mode=clone:stop_duration=0.15,format=rgb24"
             dec_cmd = [
                 get_ffmpeg_bin(), "-hide_banner", "-loglevel", "error",
-                "-loop", "1", "-framerate", f"{timeline.fps:.3f}", "-t", f"{tl_dur + 0.15:.4f}", "-i", str(media_path),
+                "-loop", "1", "-framerate", f"{out_fps:.3f}", "-t", f"{tl_dur + 0.15:.4f}", "-i", str(media_path),
                 "-an", "-vf", vf, "-frames:v", str(n_frames), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
             ]
-            _render_subpixel_zoom_pipe(dec_cmd, seg, n_frames, timeline.width, timeline.height, timeline.fps, seg_out)
+            _render_subpixel_zoom_pipe(dec_cmd, seg, n_frames, W, H, out_fps, seg_out, render_profile=eff_prof)
             return
-        vf = f"{r_prefix}{c_prefix}fps={timeline.fps:.3f},{vf_layout},tpad=stop_mode=clone:stop_duration=0.15,format=yuv420p"
+        vf = f"{r_prefix}{c_prefix}fps={out_fps:.3f},{vf_layout},tpad=stop_mode=clone:stop_duration=0.15,format=yuv420p"
         cmd = [
             get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
-            "-loop", "1", "-framerate", f"{timeline.fps:.3f}", "-t", f"{tl_dur + 0.15:.4f}", "-i", str(media_path),
+            "-loop", "1", "-framerate", f"{out_fps:.3f}", "-t", f"{tl_dur + 0.15:.4f}", "-i", str(media_path),
             "-an", "-vf", vf, "-frames:v", str(n_frames),
-            "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M", "-pix_fmt", "yuv420p", str(seg_out),
+            *_video_encode_args(eff_prof, "8M"), str(seg_out),
         ]
     else:
         eff_in_sec = seg.in_sec
@@ -921,7 +983,7 @@ def _render_single_v1_segment(
         do_stab = can_stab and (seg.stabilize if seg.stabilize is not None else timeline.default_stabilize)
         if do_stab:
             stab_path = stabilize_segment_video(
-                media_path, eff_in_sec, src_dur, seg.stabilize_smoothing, work_dir, f"seg_{idx_i:03d}"
+                media_path, eff_in_sec, src_dur, seg.stabilize_smoothing, work_dir, f"seg_{idx_i:03d}", render_profile=eff_prof
             )
             in_args = ["-i", str(stab_path)]
         else:
@@ -929,9 +991,9 @@ def _render_single_v1_segment(
 
         pts_stage = build_speed_ramp_pts_expr(seg, src_dur, tl_dur, eff_speed)
         fps_stage = (
-            f"minterpolate=fps={timeline.fps:.3f}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+            f"minterpolate=fps={out_fps:.3f}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1"
             if seg.optical_flow and eff_speed < 0.7 and has_filter("minterpolate")
-            else f"fps={timeline.fps:.3f}"
+            else f"fps={out_fps:.3f}"
         )
         if use_subpixel_zoom:
             vf = f"{r_prefix}{c_prefix}{pts_stage},{fps_stage},{vf_layout},tpad=stop_mode=clone:stop_duration=0.15,format=rgb24"
@@ -939,13 +1001,13 @@ def _render_single_v1_segment(
                 get_ffmpeg_bin(), "-hide_banner", "-loglevel", "error",
                 *in_args, "-an", "-vf", vf, "-frames:v", str(n_frames), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
             ]
-            _render_subpixel_zoom_pipe(dec_cmd, seg, n_frames, timeline.width, timeline.height, timeline.fps, seg_out)
+            _render_subpixel_zoom_pipe(dec_cmd, seg, n_frames, W, H, out_fps, seg_out, render_profile=eff_prof)
             return
         vf = f"{r_prefix}{c_prefix}{pts_stage},{fps_stage},{vf_layout},tpad=stop_mode=clone:stop_duration=0.15,format=yuv420p"
         cmd = [
             get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
             *in_args, "-an", "-vf", vf, "-frames:v", str(n_frames),
-            "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M", "-pix_fmt", "yuv420p", str(seg_out),
+            *_video_encode_args(eff_prof, "8M"), str(seg_out),
         ]
     subprocess.run(cmd, check=True)
 
@@ -955,6 +1017,8 @@ def merge_v1_segments(
     layout: list[dict],
     fps: float,
     out_mp4: Path,
+    *,
+    render_profile: str = "master",
 ) -> Path:
     has_transitions = (
         len(seg_files) > 1
@@ -1015,7 +1079,7 @@ def merge_v1_segments(
     cmd += [
         "-filter_complex", ";".join(filter_parts),
         "-map", "[v1out]", "-an",
-        "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "10M", "-pix_fmt", "yuv420p", str(out_mp4),
+        *_video_encode_args(render_profile, "10M"), str(out_mp4),
     ]
     subprocess.run(cmd, check=True)
     return out_mp4
@@ -1037,9 +1101,19 @@ def render_timeline(
     strip_audio: bool = False,
     dual_export: bool = False,
     silent_out_mp4: Path | None = None,
+    render_profile: str = "master",
 ) -> RenderResult:
-    """Render tidslinje til 24/25/30 fps H.264 MP4 med content-addressed segment-cache og parallel eksekvering."""
+    """Render tidslinje til 24/25/30 fps (eller 15 fps proxy) H.264 MP4 med content-addressed segment-cache."""
     t_start = time.monotonic()
+    eff_profile = normalize_render_profile(render_profile)
+    eff_w, eff_h, eff_fps_i = resolve_render_target(
+        timeline.aspect_ratio,
+        timeline.fps,
+        eff_profile,
+        master_dims=(timeline.width, timeline.height),
+    )
+    eff_fps = float(eff_fps_i) if eff_profile == "proxy" else float(timeline.fps)
+
     errors = validate_timeline_against_index(timeline, index)
     if errors:
         raise ValueError("Ugyldig timeline.json:\n - " + "\n - ".join(errors))
@@ -1063,7 +1137,13 @@ def render_timeline(
         for idx_i, item in enumerate(layout):
             seg = item["segment"]
             clip = clips_map[seg.clip_id]
-            key = compute_segment_cache_key(seg, clip, timeline, clips_map, project_root, use_originals) if cache else None
+            key = (
+                compute_segment_cache_key(
+                    seg, clip, timeline, clips_map, project_root, use_originals,
+                    render_profile=eff_profile, eff_w=eff_w, eff_h=eff_h, eff_fps=eff_fps,
+                )
+                if cache else None
+            )
             cached_path = cache.get(key) if (cache and key) else None
             if cached_path is not None:
                 seg_files[idx_i] = cached_path
@@ -1081,7 +1161,8 @@ def render_timeline(
                 idx_i, item, key = job
                 local_out = tmp / f"v1_{idx_i:03d}.mp4"
                 _render_single_v1_segment(
-                    idx_i, item, timeline, clips_map, project_root, use_originals, look_filter, can_stab, tmp, local_out
+                    idx_i, item, timeline, clips_map, project_root, use_originals, look_filter, can_stab, tmp, local_out,
+                    eff_w=eff_w, eff_h=eff_h, eff_fps=eff_fps, render_profile=eff_profile,
                 )
                 if cache and key:
                     return idx_i, cache.put(key, local_out)
@@ -1098,7 +1179,7 @@ def render_timeline(
         resolved_seg_files = [p for p in seg_files if p is not None]
         if progress_cb:
             progress_cb("merge", n_segs, n_segs, "Sammenkæder V1-spor og klargør lydmix...")
-        v1_merged = merge_v1_segments(resolved_seg_files, layout, timeline.fps, tmp / "v1_merged.mp4")
+        v1_merged = merge_v1_segments(resolved_seg_files, layout, eff_fps, tmp / "v1_merged.mp4", render_profile=eff_profile)
 
         # 2. Udtræk kildelyd med J/L-cut offsets + A1 VO / A2 SFX / A3 Musik
         audio_tracks: list[tuple[Path, float, float, float, float, float, str | None]] = []
@@ -1204,7 +1285,8 @@ def render_timeline(
 
         for t_idx, card in enumerate(timeline.v2_titles):
             card_png = tmp / f"title_{t_idx:03d}.png"
-            render_title_card_png(card, timeline.width, timeline.height, card_png)
+            scaled_card = _scale_title_card_for_target(card, timeline.width, eff_w)
+            render_title_card_png(scaled_card, eff_w, eff_h, card_png)
             t_end = card.start_sec + card.duration_sec
             use_fx_chain = (
                 card.style == "cinema_70s"
@@ -1213,7 +1295,7 @@ def render_timeline(
                 or card.film_grain > 0.002
             )
             if use_fx_chain:
-                cmd += ["-loop", "1", "-framerate", f"{timeline.fps:.3f}", "-t", f"{card.duration_sec:.4f}", "-i", str(card_png)]
+                cmd += ["-loop", "1", "-framerate", f"{eff_fps:.3f}", "-t", f"{card.duration_sec:.4f}", "-i", str(card_png)]
                 t_lbl = f"[tcard_{t_idx}]"
                 v_next = f"[v_ov_{t_idx}]"
                 t_chain = ["format=rgba"]
@@ -1251,11 +1333,12 @@ def render_timeline(
                 except Exception:
                     tl_beat_map = None
         for o_idx, ov in enumerate(timeline.v2_overlays):
-            ov_fps = int(round(timeline.fps))
+            ov_fps = int(round(eff_fps))
+            ov_rs = 1 if eff_profile == "proxy" else max(1, min(2, int(getattr(ov, "render_scale", 2) or 2)))
             ov_res = render_web_overlay_sequence(
                 template_ref=ov.template,
-                width=timeline.width,
-                height=timeline.height,
+                width=eff_w,
+                height=eff_h,
                 fps=ov_fps,
                 duration_ms=ov.duration_sec * 1000.0,
                 props=ov.props,
@@ -1265,6 +1348,7 @@ def render_timeline(
                 require_non_empty=ov.require_non_empty,
                 beat_map=tl_beat_map,
                 timeline_offset_ms=ov.start_sec * 1000.0,
+                render_scale=ov_rs,
             )
             ov_dir = Path(ov_res["cacheDir"])
             cmd += ["-framerate", str(ov_fps), "-start_number", "0", "-i", str(ov_dir / "frame_%06d.png")]
@@ -1330,17 +1414,17 @@ def render_timeline(
             cmd += [
                 "-filter_complex", ";".join(filter_parts),
                 "-map", v_cur, "-an", "-t", f"{total_dur:.4f}",
-                "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M",
+                *_video_encode_args(eff_profile, "8M"),
                 "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
-                "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_mp4),
+                "-movflags", "+faststart", str(out_mp4),
             ]
         else:
             cmd += [
                 "-filter_complex", ";".join(filter_parts),
                 "-map", v_cur, "-map", "[a_out]", "-t", f"{total_dur:.4f}",
-                "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M",
+                *_video_encode_args(eff_profile, "8M"),
                 "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
-                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(out_mp4),
+                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(out_mp4),
             ]
         subprocess.run(cmd, check=True)
 
@@ -1365,4 +1449,8 @@ def render_timeline(
         silent_out_mp4=silent_path_str,
         audio_streams_preview=a_prev,
         audio_streams_silent=a_sil,
+        render_profile=eff_profile,
+        width=eff_w,
+        height=eff_h,
+        fps=eff_fps,
     )

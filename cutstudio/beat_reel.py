@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from cutstudio.beats import snap_to_nearest_beat
-from cutstudio.direction import validate_direction
+from cutstudio.direction import normalize_render_profile, validate_direction
 from cutstudio.project_store import ProjectStore, safe_subpath, slugify
 from cutstudio.qa import validate_timeline_qa
 from cutstudio.renderer import probe_media_streams, render_timeline
@@ -364,6 +364,7 @@ def build_beat_synced_timeline(
     layout_mode: str = "fill",
     handle_pre_sec: float = 0.25,
     auto_ingest_cel_clips: bool = True,
+    render_profile: str | None = None,
 ) -> dict[str, Any]:
     """Byg og gem en beat-synced CutStudio 9:16 tidslinje med markers, guide-track og QA-rapport."""
     pid = slugify(project_id)
@@ -454,11 +455,14 @@ def build_beat_synced_timeline(
             dp = root / dp
         dir_doc = validate_direction(dp)
 
+    eff_profile = normalize_render_profile(render_profile or (dir_doc.get("render_profile") if dir_doc else None))
+
     v2_overlays: list[WebOverlay] = []
     if dir_doc and dir_doc.get("global_overlays"):
         for oi, gov in enumerate(dir_doc["global_overlays"]):
             if not isinstance(gov, dict) or not gov.get("template"):
                 continue
+            ov_rs = 1 if eff_profile == "proxy" else max(1, min(2, int(gov.get("render_scale", gov.get("renderScale", 2)) or 2)))
             v2_overlays.append(WebOverlay(
                 id=str(gov.get("id") or f"dir_ov_{oi + 1:02d}"),
                 start_sec=max(0.0, float(gov.get("start_sec", 0.0))),
@@ -468,6 +472,7 @@ def build_beat_synced_timeline(
                 opacity=max(0.0, min(1.0, float(gov.get("opacity", 1.0)))),
                 role=str(gov.get("role") or "overlay"),
                 require_non_empty=bool(gov.get("require_non_empty", False)),
+                render_scale=ov_rs,  # type: ignore[arg-type]
             ))
 
     saved_bm_rel: str | None = None
@@ -525,6 +530,7 @@ def build_beat_synced_timeline(
         "width": w,
         "height": h,
         "fps": fps_val,
+        "renderProfile": eff_profile,
         "bpm": bmap.get("bpm"),
         "segmentCount": len(v1_segments),
         "totalDurationSec": round(total_dur, 4),
@@ -546,8 +552,10 @@ def export_dual_reel(
     use_cache: bool = True,
     workers: int = 2,
     beat_map: dict[str, Any] | None = None,
+    render_profile: str = "master",
 ) -> dict[str, Any]:
     """Eksportér altid både preview_med_lyd.mp4 (guide-track) og instagram_lydloes.mp4 (-c:v copy -an)."""
+    eff_profile = normalize_render_profile(render_profile)
     pid = slugify(project_id)
     tid = slugify(timeline_id)
     root = store.resolve_project_root(pid)
@@ -573,12 +581,14 @@ def export_dual_reel(
         workers=workers,
         dual_export=True,
         silent_out_mp4=silent_mp4,
+        render_profile=eff_profile,
     )
     if beat_map and beat_map.get("instagram_sync_guide"):
         res.instagram_sync_guide = beat_map["instagram_sync_guide"]
 
     return {
         "ok": True,
+        "renderProfile": eff_profile,
         "preview_mp4": str(preview_mp4),
         "silent_mp4": str(silent_mp4),
         "preview_streams": probe_media_streams(preview_mp4),
