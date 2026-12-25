@@ -235,7 +235,15 @@ def test_e2e_beat_synced_reel_dual_export_and_mcp(tmp_path: Path, monkeypatch: p
     manifest_p.write_text(json.dumps({"film_id": "reel_e2e", "clips": cel_clips}), encoding="utf-8")
 
     # Verify MCP tool count (39) and call build_beat_synced_reel via JSON-RPC
-    tools_resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    prev_prof = os.environ.get("STUDIO_MCP_PROFILE")
+    os.environ["STUDIO_MCP_PROFILE"] = "full"
+    try:
+        tools_resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+    finally:
+        if prev_prof is None:
+            os.environ.pop("STUDIO_MCP_PROFILE", None)
+        else:
+            os.environ["STUDIO_MCP_PROFILE"] = prev_prof
     tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
     assert len(tools) == 39
     assert "build_beat_synced_reel" in tools

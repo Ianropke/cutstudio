@@ -257,6 +257,15 @@ def test_mcp_pipeline_and_critic_actions(tmp_path: Path, monkeypatch) -> None:
     crit = call("narrative_qa", {"action": "visual_critic", "projectId": "mproj", "timelineId": "m1",
                                  "backend": "heuristic", "minScore": 7.0})
     assert crit["source"] == "heuristic_fallback"
-    tools = {t["name"]: t for t in mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})["result"]["tools"]}
+    import os
+    prev_prof = os.environ.get("STUDIO_MCP_PROFILE")
+    os.environ["STUDIO_MCP_PROFILE"] = "full"
+    try:
+        tools = {t["name"]: t for t in mcp_server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})["result"]["tools"]}
+    finally:
+        if prev_prof is None:
+            os.environ.pop("STUDIO_MCP_PROFILE", None)
+        else:
+            os.environ["STUDIO_MCP_PROFILE"] = prev_prof
     assert len(tools) == 39
     assert "minScore" in tools["narrative_qa"]["inputSchema"]["properties"]

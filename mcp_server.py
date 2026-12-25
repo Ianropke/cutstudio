@@ -21,6 +21,7 @@ from cutstudio import __version__
 from cutstudio.audio_mix import generate_auto_duck_keyframes
 from cutstudio.beat_reel import build_beat_synced_timeline, export_dual_reel
 from cutstudio.beats import analyze_music_profile, build_beat_map
+from cutstudio.direction import normalize_render_profile
 from cutstudio.song_resolver import parse_timecode_or_sec, resolve_song_guide
 from cutstudio.bridge import (
     bridge_batch_status,
@@ -618,6 +619,7 @@ def tool_build_beat_synced_reel(args: dict) -> dict:
         layout_mode=args.get("layoutMode", "fill"),
         handle_pre_sec=float(args.get("handlePreSec", 0.25)),
         auto_ingest_cel_clips=bool(args.get("autoIngestCelClips", True)),
+        render_profile=args.get("renderProfile"),
     )
     if args.get("dualExport"):
         out_dir_raw = args.get("outDir")
@@ -637,6 +639,7 @@ def tool_build_beat_synced_reel(args: dict) -> dict:
             use_cache=bool(args.get("useCache", True)),
             workers=int(args.get("workers", 2)),
             beat_map=args.get("beatMap"),
+            render_profile=normalize_render_profile(args.get("renderProfile")),
         )
         res["export"] = exp
     return _text_res(res)
@@ -883,7 +886,14 @@ def tool_validate_timeline_qa(args: dict) -> dict:
     tl = store.load_timeline(pid, tid)
     idx = store.load_index(pid)
     sibling = store.load_timeline(pid, args["siblingTimelineId"]) if args.get("siblingTimelineId") else None
-    rep = validate_timeline_qa(tl, idx, root, timeline_id=tid, sibling_timeline=sibling)
+    rep = validate_timeline_qa(
+        tl,
+        idx,
+        root,
+        timeline_id=tid,
+        sibling_timeline=sibling,
+        safe_zone_profile=str(args.get("safeZoneProfile") or "universal_ig_2026"),
+    )
     return _text_res(rep.model_dump())
 
 
@@ -1002,6 +1012,7 @@ def tool_render_timeline(args: dict) -> dict:
         strip_audio=bool(args.get("stripAudio", False)),
         dual_export=bool(args.get("dualExport", False)),
         silent_out_mp4=silent_p,
+        render_profile=normalize_render_profile(args.get("renderProfile")),
     )
     return _text_res(res.model_dump())
 
@@ -1303,6 +1314,72 @@ def tool_narrative_qa(args: dict) -> dict:
     raise ValueError(f"Ukendt narrative_qa action: '{action}'")
 
 
+# ---------- Compact MCP Profile (v2.8.0: 3 high-level tools) ----------
+def tool_assemble_timeline(args: dict) -> dict:
+    mode = str(args.get("mode") or "auto").strip().lower()
+    if mode == "assemble_timelines" or args.get("scenes"):
+        if "outTimelineId" not in args and args.get("timelineId"):
+            args = {**args, "outTimelineId": args["timelineId"]}
+        return tool_assemble_timelines(args)
+    if mode == "narrative" or args.get("planId"):
+        store = _get_store()
+        pid = slugify(args["projectId"])
+        tid = slugify(args.get("timelineId") or "main")
+        return _text_res(compile_narrative_timeline(
+            store,
+            pid,
+            args["planId"],
+            tid,
+            preserve_bridges=bool(args.get("preserveBridges", True)),
+            auto_duck=bool(args.get("autoDuck", True)),
+            micro_fade_sec=float(args.get("microFadeSec", 0.025)),
+        ))
+    return tool_build_beat_synced_reel(args)
+
+
+def tool_export_delivery(args: dict) -> dict:
+    store = _get_store()
+    pid = args["projectId"]
+    tid = slugify(args["timelineId"])
+    eff_profile = normalize_render_profile(args.get("renderProfile"))
+    dual = bool(args.get("dualExport", True))
+
+    if args.get("outPath") or not dual:
+        out_res = json.loads(tool_render_timeline({**args, "renderProfile": eff_profile, "dualExport": dual})["content"][0]["text"])
+        payload: dict[str, object] = {"ok": True, "renderProfile": eff_profile, "dualExport": dual, "render": out_res}
+    else:
+        root = store.resolve_project_root(pid)
+        out_d = None
+        if args.get("outDir"):
+            p_od = Path(args["outDir"])
+            out_d = p_od if p_od.is_absolute() else safe_subpath(root, str(p_od))
+        exp = export_dual_reel(
+            store,
+            pid,
+            tid,
+            out_dir=out_d,
+            preview_name=str(args.get("previewName") or "preview_med_lyd.mp4"),
+            silent_name=str(args.get("silentName") or "instagram_lydloes.mp4"),
+            use_originals=bool(args.get("useOriginals", True)),
+            use_cache=bool(args.get("useCache", True)),
+            workers=int(args.get("workers", 2)),
+            beat_map=args.get("beatMap"),
+            render_profile=eff_profile,
+            dual_export=True,
+        )
+        payload = exp
+
+    inter = args.get("interchange")
+    if inter:
+        fmts = inter if isinstance(inter, list) else [str(inter)]
+        exports_acc: dict[str, str] = {}
+        for fmt_item in fmts:
+            sub = json.loads(tool_export_interchange({"projectId": pid, "timelineId": tid, "format": fmt_item})["content"][0]["text"])
+            exports_acc.update(sub.get("exports") or {})
+        payload["interchange"] = exports_acc
+    return _text_res(payload)
+
+
 # ---------- MCP værktøjs-katalog (36 tools) ----------
 TOOLS = [
     ("list_projects", "Vis alle lokale og eksternt monterede CutStudio-projekter.", {"type": "object", "properties": {}}, tool_list_projects),
@@ -1546,7 +1623,51 @@ TOOLS = [
         }}, tool_narrative_qa),
 ]
 
-TOOL_MAP = {name: fn for name, _, _, fn in TOOLS}
+FULL_TOOLS = TOOLS
+
+COMPACT_TOOLS = [
+    ("assemble_timeline", "Saml en CutStudio-tidslinje (beat_synced, scene_timed fra direction/directionPath, narrativ plan eller del-tidslinjer) i proxy/master.", {
+        "type": "object", "required": ["projectId", "timelineId"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"},
+            "mode": {"type": "string", "enum": ["auto", "beat_synced", "scene_timed", "narrative", "assemble_timelines"], "default": "auto"},
+            "direction": {"type": "object"}, "directionPath": {"type": "string"},
+            "beatMap": {"type": "object"}, "beatMapPath": {"type": "string"},
+            "celManifestPath": {"type": "string"}, "clipIds": {"type": "array", "items": {"type": "string"}},
+            "audioPath": {"type": "string"}, "fps": {"type": "integer", "enum": list(ALLOWED_FPS)},
+            "aspect": {"type": "string", "enum": ["9:16", "16:9", "4:5", "1:1"]},
+            "layoutMode": {"type": "string"}, "handlePreSec": {"type": "number"},
+            "autoIngestCelClips": {"type": "boolean"}, "planId": {"type": "string"}, "scenes": {"type": "array"},
+            "renderProfile": {"type": "string", "enum": ["proxy", "master"], "default": "master"},
+            "dualExport": {"type": "boolean"}, "outDir": {"type": "string"},
+        }}, tool_assemble_timeline),
+    ("validate_timeline_qa", "Kør pre-render QA (flash-frames, jump-cuts, audio-clipping, WebOverlays & universal_ig_2026 Safe Zones).", {
+        "type": "object", "required": ["projectId", "timelineId"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"},
+            "siblingTimelineId": {"type": "string"},
+            "safeZoneProfile": {"type": "string", "default": "universal_ig_2026"},
+            "renderProfile": {"type": "string", "enum": ["proxy", "master"]},
+        }}, tool_validate_timeline_qa),
+    ("export_delivery", "Eksportér tidslinje (dual_export preview_med_lyd + instagram_lydloes eller single med lyd) i proxy/master + evt. FCPXML/OTIO/SRT.", {
+        "type": "object", "required": ["projectId", "timelineId"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"},
+            "renderProfile": {"type": "string", "enum": ["proxy", "master"], "default": "master"},
+            "dualExport": {"type": "boolean", "default": True},
+            "outDir": {"type": "string"}, "outPath": {"type": "string"}, "silentOutPath": {"type": "string"},
+            "previewName": {"type": "string"}, "silentName": {"type": "string"},
+            "useOriginals": {"type": "boolean"}, "useCache": {"type": "boolean"}, "workers": {"type": "integer"},
+            "targetLufs": {"type": "number"}, "muteMusicOnExport": {"type": "boolean"},
+            "audioStartOffsetMs": {"type": "integer"}, "silentTailMs": {"type": "integer"},
+            "stripAudio": {"type": "boolean"},
+            "interchange": {"type": ["string", "array"]},
+        }}, tool_export_delivery),
+]
+
+TOOL_MAP = {name: fn for name, _, _, fn in [*FULL_TOOLS, *COMPACT_TOOLS]}
+
+
+def _active_tools_for_profile() -> list[tuple]:
+    profile = os.environ.get("STUDIO_MCP_PROFILE", "compact").strip().lower()
+    return FULL_TOOLS if profile == "full" else COMPACT_TOOLS
 
 
 def _send(msg: dict) -> None:
@@ -1575,11 +1696,12 @@ def handle_request(req: dict) -> dict | None:
             },
         }
     if method == "tools/list":
+        active = _active_tools_for_profile()
         return {
             "jsonrpc": "2.0",
             "id": mid,
             "result": {
-                "tools": [{"name": n, "description": d, "inputSchema": s} for n, d, s, _ in TOOLS]
+                "tools": [{"name": n, "description": d, "inputSchema": s} for n, d, s, _ in active]
             },
         }
     if method == "tools/call":

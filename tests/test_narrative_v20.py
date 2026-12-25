@@ -459,7 +459,7 @@ def test_mcp_stdio_v20_narrative_and_packaging_hygiene(tmp_path: Path) -> None:
     proc = subprocess.run(
         [sys.executable, str(repo_root / "mcp_server.py")],
         input=payload,
-        env={**os.environ, "CUTSTUDIO_ROOT": str(repo_root), "CUTSTUDIO_WORKSPACE": str(ws)},
+        env={**os.environ, "CUTSTUDIO_ROOT": str(repo_root), "CUTSTUDIO_WORKSPACE": str(ws), "STUDIO_MCP_PROFILE": "full"},
         capture_output=True, text=True, timeout=90,
     )
     assert proc.returncode == 0, f"MCP stderr: {proc.stderr}"

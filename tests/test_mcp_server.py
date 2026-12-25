@@ -17,6 +17,7 @@ def _rpc(stdin_msgs: list[dict], workspace: Path) -> list[dict]:
     env = dict(os.environ)
     env["CUTSTUDIO_ROOT"] = str(repo_root)
     env["CUTSTUDIO_WORKSPACE"] = str(workspace)
+    env["STUDIO_MCP_PROFILE"] = "full"
     payload = "\n".join(json.dumps(m) for m in stdin_msgs) + "\n"
     proc = subprocess.run(
         [sys.executable, str(repo_root / "mcp_server.py")],

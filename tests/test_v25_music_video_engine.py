@@ -189,7 +189,16 @@ def test_beat_reel_consumes_cel_manifest_v11_cut_fx(tmp_path: Path) -> None:
     assert tl.v1_segments[1].output_stepped_fps == 10.0
 
     # MCP tool count stays 39 with direction/directionPath support on build_beat_synced_reel
-    tlist = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})["result"]["tools"]
+    import os
+    prev_prof = os.environ.get("STUDIO_MCP_PROFILE")
+    os.environ["STUDIO_MCP_PROFILE"] = "full"
+    try:
+        tlist = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})["result"]["tools"]
+    finally:
+        if prev_prof is None:
+            os.environ.pop("STUDIO_MCP_PROFILE", None)
+        else:
+            os.environ["STUDIO_MCP_PROFILE"] = prev_prof
     assert len(tlist) == 39
     by_name = {t["name"]: t for t in tlist}
     assert "direction" in by_name["build_beat_synced_reel"]["inputSchema"]["properties"]
