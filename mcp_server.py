@@ -276,21 +276,6 @@ def tool_upsert_segment(args: dict) -> dict:
     return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
 
-def tool_add_web_overlay(args: dict) -> dict:
-    store = _get_store()
-    pid, tid = args["projectId"], args["timelineId"]
-    prev = store.load_timeline(pid, tid)
-    ov = WebOverlay.model_validate(args["overlay"]).model_dump()
-    data = prev.model_dump()
-    pos = next((i for i, o in enumerate(data["v2_overlays"]) if o["id"] == ov["id"]), None)
-    if pos is not None:
-        data["v2_overlays"][pos] = ov
-    else:
-        data["v2_overlays"].append(ov)
-    new_tl = Timeline.model_validate(data)
-    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
-
-
 def tool_trim_segment(args: dict) -> dict:
     store = _get_store()
     pid, tid, sid = args["projectId"], args["timelineId"], args["segmentId"]
@@ -331,21 +316,6 @@ def tool_trim_segment(args: dict) -> dict:
     return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
 
-def tool_add_web_overlay(args: dict) -> dict:
-    store = _get_store()
-    pid, tid = args["projectId"], args["timelineId"]
-    prev = store.load_timeline(pid, tid)
-    ov = WebOverlay.model_validate(args["overlay"]).model_dump()
-    data = prev.model_dump()
-    pos = next((i for i, o in enumerate(data["v2_overlays"]) if o["id"] == ov["id"]), None)
-    if pos is not None:
-        data["v2_overlays"][pos] = ov
-    else:
-        data["v2_overlays"].append(ov)
-    new_tl = Timeline.model_validate(data)
-    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
-
-
 def tool_split_segment(args: dict) -> dict:
     store = _get_store()
     pid, tid, sid = args["projectId"], args["timelineId"], args["segmentId"]
@@ -372,21 +342,6 @@ def tool_split_segment(args: dict) -> dict:
     return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
 
-def tool_add_web_overlay(args: dict) -> dict:
-    store = _get_store()
-    pid, tid = args["projectId"], args["timelineId"]
-    prev = store.load_timeline(pid, tid)
-    ov = WebOverlay.model_validate(args["overlay"]).model_dump()
-    data = prev.model_dump()
-    pos = next((i for i, o in enumerate(data["v2_overlays"]) if o["id"] == ov["id"]), None)
-    if pos is not None:
-        data["v2_overlays"][pos] = ov
-    else:
-        data["v2_overlays"].append(ov)
-    new_tl = Timeline.model_validate(data)
-    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
-
-
 def tool_reorder_segments(args: dict) -> dict:
     store = _get_store()
     pid, tid = args["projectId"], args["timelineId"]
@@ -401,21 +356,6 @@ def tool_reorder_segments(args: dict) -> dict:
     return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
 
-def tool_add_web_overlay(args: dict) -> dict:
-    store = _get_store()
-    pid, tid = args["projectId"], args["timelineId"]
-    prev = store.load_timeline(pid, tid)
-    ov = WebOverlay.model_validate(args["overlay"]).model_dump()
-    data = prev.model_dump()
-    pos = next((i for i, o in enumerate(data["v2_overlays"]) if o["id"] == ov["id"]), None)
-    if pos is not None:
-        data["v2_overlays"][pos] = ov
-    else:
-        data["v2_overlays"].append(ov)
-    new_tl = Timeline.model_validate(data)
-    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
-
-
 def tool_delete_segment(args: dict) -> dict:
     store = _get_store()
     pid, tid, sid = args["projectId"], args["timelineId"], args["segmentId"]
@@ -425,21 +365,6 @@ def tool_delete_segment(args: dict) -> dict:
     data["v1_segments"] = [s for s in data["v1_segments"] if s["id"] != sid]
     if len(data["v1_segments"]) == before:
         raise KeyError(f"Segment '{sid}' ikke fundet.")
-    new_tl = Timeline.model_validate(data)
-    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
-
-
-def tool_add_web_overlay(args: dict) -> dict:
-    store = _get_store()
-    pid, tid = args["projectId"], args["timelineId"]
-    prev = store.load_timeline(pid, tid)
-    ov = WebOverlay.model_validate(args["overlay"]).model_dump()
-    data = prev.model_dump()
-    pos = next((i for i, o in enumerate(data["v2_overlays"]) if o["id"] == ov["id"]), None)
-    if pos is not None:
-        data["v2_overlays"][pos] = ov
-    else:
-        data["v2_overlays"].append(ov)
     new_tl = Timeline.model_validate(data)
     return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
@@ -660,21 +585,6 @@ def tool_set_audio_track(args: dict) -> dict:
         items[idx_pos] = aclip
     else:
         items.append(aclip)
-    new_tl = Timeline.model_validate(data)
-    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
-
-
-def tool_add_web_overlay(args: dict) -> dict:
-    store = _get_store()
-    pid, tid = args["projectId"], args["timelineId"]
-    prev = store.load_timeline(pid, tid)
-    ov = WebOverlay.model_validate(args["overlay"]).model_dump()
-    data = prev.model_dump()
-    pos = next((i for i, o in enumerate(data["v2_overlays"]) if o["id"] == ov["id"]), None)
-    if pos is not None:
-        data["v2_overlays"][pos] = ov
-    else:
-        data["v2_overlays"].append(ov)
     new_tl = Timeline.model_validate(data)
     return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
