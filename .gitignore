@@ -14,3 +14,4 @@ packaging/pkg/
 packaging/*.zip
 projects/
 projects.json
+tests/qa_*.png
