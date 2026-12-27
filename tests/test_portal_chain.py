@@ -23,6 +23,7 @@ from cutstudio.portal_chain import (
     compute_parent_view_and_portal_screen,
     eval_depth_at_time,
     eval_depth_velocity_at_time,
+    eval_video_tail_warp,
     extract_gate3_transition_strips,
     project_portal_to_cover_frame,
     render_portal_preflight_sheet,
@@ -651,6 +652,31 @@ def test_model_a_hybrid_video_bridge_and_post_fx_render(tmp_path: Path) -> None:
     info = probe_media_streams(out_mp4)
     assert info["video_streams"] == 1
     assert info["audio_streams"] == 0
+
+
+def test_tail_warp_monotonic_and_zoom_pivot_y_preserves_top_headroom() -> None:
+    """Verificér monoton Flow-hale-acceleration (eval_video_tail_warp) og top-forankret zoom_pivot_y."""
+    us = np.linspace(0.0, 1.0, 101)
+    ws = [eval_video_tail_warp(float(u), tail_speed_mult=2.2, tail_start_frac=0.65) for u in us]
+    assert ws[0] == pytest.approx(0.0, abs=1e-6)
+    assert ws[-1] == pytest.approx(1.0, abs=1e-6)
+    diffs = np.diff(ws)
+    assert float(diffs.min()) > 0.0, "Hale-tidskurven skal være strengt monoton"
+    # Sluthastigheden skal være tydeligt højere end starthastigheden (~2.2x)
+    assert diffs[-1] > diffs[0] * 1.9
+
+    # Top-forankret 2.5D depth-parallax (pivot_y=0.10): top-linjen flytter sig langt mindre end bunden
+    h, w = 200, 120
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    img[10:20, :, :] = 255  # Hvidt "spir" tæt ved toppen (y=10..20)
+    img[160:180, :, :] = 200  # Forgrund i bunden
+    depth_01 = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None] * np.ones((1, w), dtype=np.float32)
+
+    w_top = apply_depth_parallax_25d(img, depth_01, progress=1.0, strength=0.03, pivot_y=0.10)
+    # Top-spiret (y=10..20) må stadig være fuldt synligt og uberørt af topkanten (y=0..4 forbliver sort!)
+    assert float(w_top[0:4, :, :].mean()) < 5.0, "Top-forankret pivot_y=0.10 må bevare ren top-margin over spiret"
+    assert float(w_top[8:22, :, :].max()) > 200.0
+
 
 
 

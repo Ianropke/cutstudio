@@ -339,10 +339,14 @@ class PortalNode(BaseModel):
     video_in_sec: float = Field(default=0.0, ge=0.0)
     video_out_sec: float | None = Field(default=None, gt=0.0)
     video_speed: float = Field(default=1.0, gt=0.1, le=4.0)
+    video_tail_speed_mult: float = Field(default=1.0, ge=1.0, le=3.5)
+    video_tail_start_frac: float = Field(default=0.68, ge=0.30, le=0.95)
     entry_zoom_scale: float = Field(default=1.0, ge=1.0, le=2.0)
     exit_zoom_scale: float = Field(default=1.0, ge=1.0, le=2.0)
-    zoom_ease: Literal["linear", "ease_in", "ease_out", "ease_in_out"] = "linear"
+    zoom_pivot_y: float = Field(default=0.5, ge=0.05, le=0.95)
+    zoom_ease: Literal["linear", "ease_in", "ease_in_cubic", "ease_out", "ease_in_out"] = "linear"
     crossfade_in_sec: float = Field(default=0.0, ge=0.0, le=1.0)
+    crossfade_follow_motion: bool = True
     note: str | None = None
 
 

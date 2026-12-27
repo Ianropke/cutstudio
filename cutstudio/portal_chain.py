@@ -53,11 +53,35 @@ def _ease_unit(u: float, mode: str) -> float:
     t = max(0.0, min(1.0, float(u)))
     if mode == "ease_in":
         return t * t
+    if mode == "ease_in_cubic":
+        return t * t * t
     if mode == "ease_out":
         return 1.0 - (1.0 - t) * (1.0 - t)
     if mode == "ease_in_out":
         return t * t * (3.0 - 2.0 * t)
     return t
+
+
+def eval_video_tail_warp(u: float, tail_speed_mult: float, tail_start_frac: float) -> float:
+    """Glat, strengt monoton tidskurve u -> u_src i [0..1], der komprimerer Flow-broers langsomme ease-out-hale.
+
+    Integrerer hastighedsprofilen w(x) = 1 + (M - 1) * smoothstep((x - u0) / (1 - u0)) eksakt analytisk.
+    """
+    t = max(0.0, min(1.0, float(u)))
+    m = max(1.0, float(tail_speed_mult))
+    u0 = max(0.30, min(0.95, float(tail_start_frac)))
+    if m <= 1.0 + 1e-4:
+        return t
+    span = max(1e-4, 1.0 - u0)
+
+    def _integral(x: float) -> float:
+        if x <= u0:
+            return x
+        s = min(1.0, (x - u0) / span)
+        # Integral af smoothstep(s) = 3s^2 - 2s^3 er s^3 - 0.5*s^4
+        return x + (m - 1.0) * span * (s * s * s - 0.5 * s * s * s * s)
+
+    return max(0.0, min(1.0, _integral(t) / max(1e-6, _integral(1.0))))
 
 
 def _load_depth_map_01(
@@ -107,6 +131,7 @@ def apply_depth_parallax_25d(
     *,
     sway_x: float = 0.0,
     sway_y: float = 0.0,
+    pivot_y: float = 0.5,
 ) -> np.ndarray:
     """Ægte 2.5D-dybdeparallakse via vektoriseret backward-mapping (forgrund flytter sig hurtigere end baggrund)."""
     if strength <= 1e-5 or (abs(progress) <= 1e-5 and abs(sway_x) <= 1e-5 and abs(sway_y) <= 1e-5):
@@ -119,9 +144,10 @@ def apply_depth_parallax_25d(
     else:
         depth_use = depth_01
 
+    py = max(0.05, min(0.95, float(pivot_y)))
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     nx = (xx / max(1.0, float(w - 1))) - 0.5
-    ny = (yy / max(1.0, float(h - 1))) - 0.5
+    ny = (yy / max(1.0, float(h - 1))) - py
 
     # Himmel (depth ~ 0) forbliver næsten forankret; forgrund (depth ~ 0.8-1.0) glider tydeligt i 3D-dybde
     d_rel = np.clip(depth_use - 0.12, -0.12, 0.88)
@@ -131,7 +157,7 @@ def apply_depth_parallax_25d(
     local_scale = (1.0 + s_amt * p * d_rel * 2.4) * overscan
 
     src_nx = nx / np.maximum(0.5, local_scale) - float(sway_x) * d_rel + 0.5
-    src_ny = ny / np.maximum(0.5, local_scale) - float(sway_y) * d_rel + 0.5
+    src_ny = ny / np.maximum(0.5, local_scale) - float(sway_y) * d_rel + py
 
     src_x = np.clip(src_nx * (w - 1), 0.0, float(w - 1) - 1e-4)
     src_y = np.clip(src_ny * (h - 1), 0.0, float(h - 1) - 1e-4)
@@ -218,14 +244,31 @@ class VideoNodeReader:
         focus_x: float = 0.5,
         focus_y: float = 0.5,
         sequential: bool = True,
+        seg_dur_sec: float | None = None,
+        tail_speed_mult: float = 1.0,
+        tail_start_frac: float = 0.68,
+        src_fps: float | None = None,
     ) -> np.ndarray:
-        """Returnér RGB24-frame (out_h, out_w, 3) ved local_t_sec inde i videoklippet."""
-        src_t = float(video_in_sec) + max(0.0, float(local_t_sec)) * float(video_speed)
+        """Returnér RGB24-frame (out_h, out_w, 3) ved local_t_sec inde i videoklippet (inkl. valgfri hale-acceleration)."""
+        use_tail_warp = float(tail_speed_mult) > 1.001 and seg_dur_sec is not None and video_out_sec is not None
+        if use_tail_warp:
+            u_lin = max(0.0, min(1.0, float(local_t_sec) / max(1e-4, float(seg_dur_sec))))
+            u_warped = eval_video_tail_warp(u_lin, tail_speed_mult, tail_start_frac)
+            src_span = max(0.05, float(video_out_sec) - float(video_in_sec))
+            src_t = float(video_in_sec) + u_warped * src_span
+            pipe_fps = float(src_fps) if (src_fps and src_fps >= 12.0) else float(out_fps)
+            frame_idx = max(0, int(round((src_t - float(video_in_sec)) * pipe_fps)))
+            pipe_speed = 1.0
+        else:
+            src_t = float(video_in_sec) + max(0.0, float(local_t_sec)) * float(video_speed)
+            pipe_fps = float(out_fps)
+            frame_idx = max(0, int(round(max(0.0, float(local_t_sec)) * float(out_fps))))
+            pipe_speed = float(video_speed)
+
         if video_out_sec is not None:
-            eof_margin = max(0.045, 1.1 / max(12.0, float(out_fps)))
+            eof_margin = max(0.045, 1.1 / max(12.0, pipe_fps))
             src_t = min(src_t, max(float(video_in_sec), float(video_out_sec) - eof_margin))
 
-        frame_idx = max(0, int(round(max(0.0, float(local_t_sec)) * float(out_fps))))
         vf_crop = self._build_crop_scale_vf(src_w, src_h, out_w, out_h, focus_x, focus_y)
 
         if not sequential:
@@ -243,7 +286,6 @@ class VideoNodeReader:
             ]
             raw = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False).stdout
             if len(raw) < nbytes:
-                # EOF-sikker fallback: hent allersidste tilgængelige frame hvis src_t ramte lige ved klippets slutning
                 cmd_eof = [
                     get_ffmpeg_bin(), "-hide_banner", "-loglevel", "error",
                     "-sseof", "-0.12", "-i", str(video_path),
@@ -265,12 +307,12 @@ class VideoNodeReader:
         # Sekventiel streaming-pipe (kun 1 aktiv FFmpeg-proces ad gangen -> <15 MB RAM på M1!)
         pkey = (
             str(video_path), out_w, out_h, round(video_in_sec, 4),
-            round(video_speed, 4), round(out_fps, 3), round(focus_x, 4), round(focus_y, 4),
+            round(pipe_speed, 4), round(pipe_fps, 3), round(focus_x, 4), round(focus_y, 4),
         )
         if self._active_key != pkey or frame_idx < self._last_idx:
             self._close_pipe()
-            pts_expr = f"(PTS-STARTPTS)/{float(video_speed):.6f}"
-            vf = f"{vf_crop},setpts={pts_expr},fps={float(out_fps):.4f}"
+            pts_expr = f"(PTS-STARTPTS)/{pipe_speed:.6f}"
+            vf = f"{vf_crop},setpts={pts_expr},fps={pipe_fps:.4f}"
             cmd = [get_ffmpeg_bin(), "-hide_banner", "-loglevel", "error"]
             if video_in_sec > 1e-4:
                 cmd += ["-ss", f"{float(video_in_sec):.4f}"]
@@ -1355,6 +1397,84 @@ def apply_portal_post_fx(
     return np.clip(arr, 0.0, 255.0).astype(np.uint8)
 
 
+def _sample_zoomed_frame_pivot(
+    img: Image.Image,
+    pivot_x: float,
+    pivot_y: float,
+    scale: float,
+    out_w: int,
+    out_h: int,
+    *,
+    resample: Image.Resampling = Image.Resampling.LANCZOS,
+) -> np.ndarray:
+    """Pivot-forankret sub-pixel zoom: ved pivot_y=0.15 forbliver top-spiret/himmel forankret mens bunden glider ud."""
+    iw, ih = img.size
+    s = max(1.0, float(scale))
+    cw = iw / s
+    ch = ih / s
+    px = max(0.0, min(1.0, float(pivot_x)))
+    py = max(0.0, min(1.0, float(pivot_y)))
+    x0 = max(0.0, min(iw - cw, px * (iw - cw)))
+    y0 = max(0.0, min(ih - ch, py * (ih - ch)))
+    sampled = img.resize((out_w, out_h), resample=resample, box=(x0, y0, x0 + cw, y0 + ch))
+    return np.asarray(sampled, dtype=np.uint8)
+
+
+def _apply_node_motion_pass(
+    base_im_or_u8: Image.Image | np.ndarray,
+    node: PortalNode,
+    u_motion: float,
+    t_global: float,
+    cfg: PortalChainConfig,
+    project_root: Path,
+    out_w: int,
+    out_h: int,
+    fx: float,
+    fy: float,
+    res_filter: Image.Resampling,
+    *,
+    proxy_fast: bool = False,
+) -> np.ndarray:
+    """Anvend node-bevægelse (pivot-zoom + CoreML 2.5D depth-parallax + micro-float) på et billede.
+
+    Bruges både på indgående foto og synkront på udgående bro-slutframe under moving crossfade (0.0 px drift!).
+    """
+    u_eased = _ease_unit(u_motion, node.zoom_ease)
+    s0 = max(1.0, float(node.entry_zoom_scale))
+    s1 = max(1.0, float(node.exit_zoom_scale))
+    s_cur = s0 * ((s1 / s0) ** u_eased) if abs(s1 - s0) > 1e-4 else s0
+    py = float(node.zoom_pivot_y)
+
+    if isinstance(base_im_or_u8, Image.Image):
+        frame_u8 = _sample_zoomed_frame_pivot(base_im_or_u8, 0.5, py, s_cur, out_w, out_h, resample=res_filter)
+    else:
+        if s_cur > 1.0005 or base_im_or_u8.shape[1] != out_w or base_im_or_u8.shape[0] != out_h:
+            frame_u8 = _sample_zoomed_frame_pivot(
+                Image.fromarray(base_im_or_u8, mode="RGB"), 0.5, py, s_cur, out_w, out_h, resample=res_filter
+            )
+        else:
+            frame_u8 = base_im_or_u8
+
+    if node.depth_map_path and node.depth_parallax_strength > 1e-4:
+        dm = _load_depth_map_01(node.depth_map_path, project_root, out_w, out_h, fx, fy)
+        if dm is not None:
+            p_val = u_eased if node.zoom_ease != "ease_out" else (1.0 - (1.0 - u_motion) ** 3)
+            env_in = _smoothstep(u_motion / 0.25)
+            float_amp = float(cfg.post_fx.camera_micro_float) * env_in
+            sway_x = 0.008 * math.sin(t_global * 0.75) * float_amp if float_amp > 1e-3 else 0.0
+            sway_y = 0.005 * math.cos(t_global * 0.58 + 0.5) * float_amp if float_amp > 1e-3 else 0.0
+            frame_u8 = apply_depth_parallax_25d(
+                frame_u8, dm, p_val, float(node.depth_parallax_strength), sway_x=sway_x, sway_y=sway_y, pivot_y=py
+            )
+
+    if cfg.post_fx.camera_micro_float > 1e-3 and node.role not in ("video_bridge", "live_photo"):
+        env_in = _smoothstep(u_motion / 0.25)
+        frame_u8 = _apply_camera_micro_float(
+            frame_u8, t_global, float(cfg.post_fx.camera_micro_float) * env_in, proxy_fast=proxy_fast
+        )
+    return frame_u8
+
+
 def _render_single_hybrid_node(
     node: PortalNode,
     clip: ClipEntry,
@@ -1377,25 +1497,22 @@ def _render_single_hybrid_node(
     fx = node.focus_x if node.focus_x is not None else (node.portal.anchor_x if node.portal else 0.5)
     fy = node.focus_y if node.focus_y is not None else (node.portal.anchor_y if node.portal else 0.5)
     u = max(0.0, min(1.0, local_t / max(1e-4, seg_dur)))
-    u_eased = _ease_unit(u, node.zoom_ease)
 
     s0 = max(1.0, float(node.entry_zoom_scale))
     s1 = max(1.0, float(node.exit_zoom_scale))
-    # Forsink zoom/parallakse-fremdrift til EFTER optisk crossfade (u_motion=0 i hele crossfade-vinduet -> 0.0 px ghosting!)
-    cf_hold = float(node.crossfade_in_sec) if node.role == "photo" else 0.0
+    # Med crossfade_follow_motion=True starter fremdrift med det samme (u_motion=u -> 0 stop-go-pause!),
+    # fordi udgående bro-frame med-skaleres eksakt synkront under crossfaden.
+    cf_hold = 0.0 if node.crossfade_follow_motion else (float(node.crossfade_in_sec) if node.role == "photo" else 0.0)
     if cf_hold > 1e-4 and seg_dur > cf_hold + 0.05:
         u_motion = max(0.0, min(1.0, (local_t - cf_hold) / max(1e-4, seg_dur - cf_hold)))
     else:
         u_motion = u
-    u_eased = _ease_unit(u_motion, node.zoom_ease)
-    s_cur = s0 * ((s1 / s0) ** u_eased) if abs(s1 - s0) > 1e-4 else s0
     zoom_vel = abs(math.log2(s1 / s0)) / max(0.25, seg_dur - cf_hold) if abs(s1 - s0) > 1e-4 else 0.0
     res_filter = _pil_resample(cfg.post_fx.resample_quality, proxy_fast=proxy_fast)
 
     if node.role in ("live_photo", "video_bridge"):
         if video_reader is None:
             video_reader = VideoNodeReader()
-        # Dekodér med let overscan hvis noden zoomer, ellers eksakt (out_w, out_h)
         max_z = max(s0, s1)
         dec_scale = min(1.25, max_z) if max_z > 1.005 else 1.0
         dec_w = max(2, int(round(out_w * dec_scale)) // 2 * 2)
@@ -1414,36 +1531,20 @@ def _render_single_hybrid_node(
             focus_x=fx,
             focus_y=fy,
             sequential=sequential_video,
+            seg_dur_sec=seg_dur,
+            tail_speed_mult=float(node.video_tail_speed_mult),
+            tail_start_frac=float(node.video_tail_start_frac),
+            src_fps=float(clip.fps),
         )
-        if s_cur > 1.0005 or dec_w != out_w or dec_h != out_h:
-            im = Image.fromarray(raw_u8, mode="RGB")
-            frame_u8 = _sample_zoomed_frame(im, 0.5, 0.5, s_cur, out_w, out_h, resample=res_filter)
-        else:
-            frame_u8 = raw_u8
+        frame_u8 = _apply_node_motion_pass(
+            raw_u8, node, u_motion, t_global, cfg, project_root, out_w, out_h, fx, fy, res_filter, proxy_fast=proxy_fast
+        )
         if node.role == "video_bridge":
-            # Flow 3D fly-through bærer allerede fremad-bevægelse -> moderat hastighed til subtil kant-shutter
             zoom_vel = max(zoom_vel, 0.35)
     else:
         im, _ = img_cache.get(node.id, src_path, focus_x=fx, focus_y=fy)
-        frame_u8 = _sample_zoomed_frame(im, 0.5, 0.5, s_cur, out_w, out_h, resample=res_filter)
-
-    if node.depth_map_path and node.depth_parallax_strength > 1e-4:
-        dm = _load_depth_map_01(node.depth_map_path, project_root, out_w, out_h, fx, fy)
-        if dm is not None:
-            # Kontinuerlig 3D-parallakse-fremdrift efter 0.0 px crossfade-lås + blid indtonet 3D-svæv
-            p_val = u_eased if node.zoom_ease != "ease_out" else (1.0 - (1.0 - u_motion) ** 3)
-            env_in = _smoothstep(u_motion / 0.25)
-            float_amp = float(cfg.post_fx.camera_micro_float) * env_in
-            sway_x = 0.008 * math.sin(t_global * 0.75) * float_amp if float_amp > 1e-3 else 0.0
-            sway_y = 0.005 * math.cos(t_global * 0.58 + 0.5) * float_amp if float_amp > 1e-3 else 0.0
-            frame_u8 = apply_depth_parallax_25d(
-                frame_u8, dm, p_val, float(node.depth_parallax_strength), sway_x=sway_x, sway_y=sway_y
-            )
-
-    if cfg.post_fx.camera_micro_float > 1e-3 and node.role not in ("video_bridge", "live_photo"):
-        env_in = _smoothstep(u_motion / 0.25)
-        frame_u8 = _apply_camera_micro_float(
-            frame_u8, t_global, float(cfg.post_fx.camera_micro_float) * env_in, proxy_fast=proxy_fast
+        frame_u8 = _apply_node_motion_pass(
+            im, node, u_motion, t_global, cfg, project_root, out_w, out_h, fx, fy, res_filter, proxy_fast=proxy_fast
         )
 
     # Optisk MTF/skarpheds-rampe på 4K-foto efter 1080p video_bridge (0.65px -> 0.0px over 0.70s = usynlig fokus-overgang!)
@@ -1813,6 +1914,16 @@ def composite_portal_frame(
                 proxy_fast=proxy_fast,
                 sequential_video=False,
             )
+            # Synkron moving crossfade: med-skalér + 2.5D-warp udgående slutframe eksakt som indgående foto
+            # -> 0.0 px relativ drift (0 dobbeltsko) OG 0 stop-go-pause!
+            if cur_node.crossfade_follow_motion and cur_node.role == "photo":
+                cur_fx = cur_node.focus_x if cur_node.focus_x is not None else (cur_node.portal.anchor_x if cur_node.portal else 0.5)
+                cur_fy = cur_node.focus_y if cur_node.focus_y is not None else (cur_node.portal.anchor_y if cur_node.portal else 0.5)
+                u_cf = max(0.0, min(1.0, local_t / max(1e-4, seg_dur)))
+                res_f = _pil_resample(cfg.post_fx.resample_quality, proxy_fast=proxy_fast)
+                prev_u8 = _apply_node_motion_pass(
+                    prev_u8, cur_node, u_cf, t_sec, cfg, project_root, out_w, out_h, cur_fx, cur_fy, res_f, proxy_fast=proxy_fast
+                )
             w_in = _smoothstep(local_t / float(cur_node.crossfade_in_sec))
             blended = prev_u8.astype(np.float32) * (1.0 - w_in) + frame_u8.astype(np.float32) * w_in
             frame_u8 = np.clip(blended, 0.0, 255.0).astype(np.uint8)
