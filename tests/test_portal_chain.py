@@ -11,6 +11,7 @@ import pytest
 
 from cutstudio.portal_chain import (
     SlidingWindowImageCache,
+    VideoNodeReader,
     apply_depth_parallax_25d,
     apply_portal_post_fx,
     check_portal_cover_bounds,
@@ -676,6 +677,34 @@ def test_tail_warp_monotonic_and_zoom_pivot_y_preserves_top_headroom() -> None:
     # Top-spiret (y=10..20) må stadig være fuldt synligt og uberørt af topkanten (y=0..4 forbliver sort!)
     assert float(w_top[0:4, :, :].mean()) < 5.0, "Top-forankret pivot_y=0.10 må bevare ren top-margin over spiret"
     assert float(w_top[8:22, :, :].max()) > 200.0
+
+
+def test_video_node_reader_display_p3_and_hdr_color_management(tmp_path: Path) -> None:
+    """Verificér at VideoNodeReader detekterer Display P3 (smpte432) -> BT.709 og dekoder uden fejl."""
+    import subprocess
+    from cutstudio.inspect import get_ffmpeg_bin
+
+    p3_mp4 = tmp_path / "live_p3.mp4"
+    subprocess.run(
+        [
+            get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=0xCC6633:s=240x320:r=30:d=0.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-color_primaries", "smpte432", "-color_trc", "bt709", "-colorspace", "smpte170m",
+            str(p3_mp4),
+        ],
+        check=True,
+    )
+    reader = VideoNodeReader()
+    try:
+        prefix = reader._probe_color_prefix_vf(p3_mp4)
+        assert "colorspace=all=bt709" in prefix
+        frame = reader.get_frame(p3_mp4, 240, 320, 180, 320, 0.1, sequential=False)
+        assert frame.shape == (320, 180, 3)
+        assert float(frame.mean()) > 40.0
+    finally:
+        reader.close()
+
 
 
 

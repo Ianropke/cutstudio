@@ -15,15 +15,18 @@ Funktioner:
 from __future__ import annotations
 
 from collections import OrderedDict
+from io import BytesIO
+import json
 import math
 from pathlib import Path
 import subprocess
 from typing import Any, Callable
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageCms, ImageDraw, ImageFilter, ImageOps
 
 from cutstudio.inspect import get_ffmpeg_bin, resolve_project_path
+from cutstudio.media_bin import get_ffprobe_bin
 from cutstudio.schema import (
     ClipEntry,
     PortalChainConfig,
@@ -177,7 +180,7 @@ def apply_depth_parallax_25d(
 
 
 class VideoNodeReader:
-    """Apple M1 8 GB RAM-sikret video- og Live Photo-læser (maks. 1 aktiv FFmpeg-pipe pr. node)."""
+    """Apple M1 8 GB RAM-sikret video- og Live Photo-læser (maks. 1 aktiv FFmpeg-pipe pr. node, Display-P3/HDR->BT.709)."""
 
     def __init__(self) -> None:
         self._active_key: tuple[str, int, int, float, float, float, float, float] | None = None
@@ -187,6 +190,48 @@ class VideoNodeReader:
         self._last_idx: int = -1
         self._eof: bool = False
         self._frame_cache: OrderedDict[tuple[str, int, int, int, float, float], np.ndarray] = OrderedDict()
+        self._color_vf_cache: dict[str, str] = {}
+
+    def _probe_color_prefix_vf(self, video_path: Path) -> str:
+        """Detektér Display P3 (smpte432) / 10-bit HLG/PQ HDR og returnér korrekt BT.709 SDR farvekonvertering."""
+        key = str(video_path)
+        cached = self._color_vf_cache.get(key)
+        if cached is not None:
+            return cached
+        vf_prefix = ""
+        try:
+            out = subprocess.check_output(
+                [
+                    get_ffprobe_bin(), "-v", "error", "-select_streams", "v:0",
+                    "-show_entries", "stream=color_primaries,color_transfer,color_space,pix_fmt",
+                    "-of", "json", str(video_path),
+                ],
+                stderr=subprocess.DEVNULL,
+            ).decode("utf-8", "ignore")
+            streams = json.loads(out).get("streams", [])
+            if streams:
+                st = streams[0]
+                trc = str(st.get("color_transfer") or "").lower()
+                prim = str(st.get("color_primaries") or "").lower()
+                cspace = str(st.get("color_space") or "").lower()
+                if trc in ("arib-std-b67", "smpte2084"):
+                    # 10-bit HLG / Dolby Vision / PQ HDR -> BT.709 SDR via Hable tonemap
+                    in_p = prim if prim in ("bt2020", "smpte432", "bt709") else "bt2020"
+                    in_s = "bt2020ncl" if "2020" in cspace else (cspace if cspace in ("bt709", "smpte170m") else "bt2020ncl")
+                    vf_prefix = (
+                        f"format=gbrpf32le,colorspace=all=bt709:iprimaries={in_p}:ispace={in_s}:trc=linear:fast=0,"
+                        "tonemap=hable:desat=0,colorspace=all=bt709:trc=bt709:fast=0,"
+                    )
+                elif prim in ("smpte432", "bt2020") or cspace in ("smpte170m", "bt2020nc"):
+                    # Apple Display P3 (smpte432) / wide-gamut SDR Live Photo -> eksplicit BT.709 SDR
+                    in_p = prim if prim in ("smpte432", "bt2020", "bt709", "smpte170m") else "bt709"
+                    in_t = trc if trc in ("bt709", "smpte170m", "iec61966-2-1", "gamma22") else "bt709"
+                    in_s = "bt2020ncl" if cspace == "bt2020nc" else (cspace if cspace in ("bt709", "smpte170m", "bt470bg") else "bt709")
+                    vf_prefix = f"colorspace=all=bt709:iprimaries={in_p}:itrc={in_t}:ispace={in_s}:fast=0,"
+        except Exception:
+            vf_prefix = ""
+        self._color_vf_cache[key] = vf_prefix
+        return vf_prefix
 
     def _close_pipe(self) -> None:
         if self._proc is not None:
@@ -269,7 +314,8 @@ class VideoNodeReader:
             eof_margin = max(0.045, 1.1 / max(12.0, pipe_fps))
             src_t = min(src_t, max(float(video_in_sec), float(video_out_sec) - eof_margin))
 
-        vf_crop = self._build_crop_scale_vf(src_w, src_h, out_w, out_h, focus_x, focus_y)
+        color_prefix = self._probe_color_prefix_vf(video_path)
+        vf_crop = color_prefix + self._build_crop_scale_vf(src_w, src_h, out_w, out_h, focus_x, focus_y)
 
         if not sequential:
             ckey = (str(video_path), out_w, out_h, int(round(src_t * 1000.0)), round(focus_x, 3), round(focus_y, 3))
@@ -841,7 +887,17 @@ class SlidingWindowImageCache:
             self.evictions += 1
 
         with Image.open(path) as raw:
+            icc_bytes = raw.info.get("icc_profile")
             im = ImageOps.exif_transpose(raw).convert("RGB")
+            if icc_bytes:
+                try:
+                    src_prof = ImageCms.ImageCmsProfile(BytesIO(icc_bytes))
+                    dst_prof = ImageCms.createProfile("sRGB")
+                    converted = ImageCms.profileToProfile(im, src_prof, dst_prof, outputMode="RGB")
+                    if converted is not None:
+                        im = converted
+                except Exception:
+                    pass
             src_w, src_h = im.size
             x0f, y0f, vwf, vhf = _compute_cover_crop_window(
                 src_w, src_h, self.target_w, self.target_h, focus_x, focus_y
