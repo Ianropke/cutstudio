@@ -653,6 +653,19 @@ def test_model_a_hybrid_video_bridge_and_post_fx_render(tmp_path: Path) -> None:
     info = probe_media_streams(out_mp4)
     assert info["video_streams"] == 1
     assert info["audio_streams"] == 0
+    probe = subprocess.run(
+        [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=pix_fmt,color_space,color_transfer,color_primaries",
+            "-of", "default=noprint_wrappers=1", str(out_mp4),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    tags = dict(line.split("=", 1) for line in probe.stdout.strip().splitlines() if "=" in line)
+    assert tags.get("pix_fmt") == "yuv420p"
+    assert tags.get("color_space") == "bt709"
+    assert tags.get("color_transfer") == "bt709"
+    assert tags.get("color_primaries") == "bt709"
 
 
 def test_tail_warp_monotonic_and_zoom_pivot_y_preserves_top_headroom() -> None:

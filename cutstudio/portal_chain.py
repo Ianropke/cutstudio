@@ -2048,14 +2048,18 @@ def render_portal_chain_video(
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
 
     enc_args = video_encode_args or ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"]
+    bt709_vf = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+    vf_chain = f"{post_look_filter},{bt709_vf}" if post_look_filter else bt709_vf
     enc_cmd = [
         get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", f"{fps:.3f}", "-i", "pipe:0",
         "-an", "-frames:v", str(n_frames),
+        "-vf", vf_chain,
+        *enc_args,
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+        "-movflags", "+faststart",
+        str(out_mp4),
     ]
-    if post_look_filter:
-        enc_cmd += ["-vf", f"{post_look_filter},format=yuv420p"]
-    enc_cmd += [*enc_args, str(out_mp4)]
 
     max_edge = min(cfg.memory.max_source_long_edge_px, 1920) if proxy_fast else cfg.memory.max_source_long_edge_px
     img_cache = SlidingWindowImageCache(
