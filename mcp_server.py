@@ -54,6 +54,10 @@ from cutstudio.narrative import (
 from cutstudio.narrative_qa import auto_fix_narrative_qa, validate_narrative_qa
 from cutstudio.pipeline import pipeline_status, run_pipeline
 from cutstudio.visual_critic import critique_timeline
+from cutstudio.portal_chain import (
+    render_portal_preflight_sheet,
+    render_portal_transition_strip,
+)
 from cutstudio.presets import EDIT_PRESETS, apply_edit_preset, assemble_timelines, clone_aspect_variant
 from cutstudio.project_store import ProjectStore, safe_subpath, slugify
 from cutstudio.qa import validate_timeline_qa
@@ -61,6 +65,7 @@ from cutstudio.renderer import render_timeline
 from cutstudio.schema import (
     AudioClip,
     CropBox,
+    PortalChainConfig,
     Timeline,
     TitleCard,
     VideoSegment,
@@ -927,6 +932,49 @@ def tool_render_timeline(args: dict) -> dict:
     return _text_res(res.model_dump())
 
 
+def tool_portal_chain(args: dict) -> dict:
+    store = _get_store()
+    pid, tid = args["projectId"], args["timelineId"]
+    action = str(args.get("action") or "preflight_sheet")
+    root = store.resolve_project_root(pid)
+    tl = store.load_timeline(pid, tid)
+    idx = store.load_index(pid)
+
+    if action == "configure":
+        cfg = PortalChainConfig.model_validate(args["portalChain"])
+        tl.portal_chain = cfg
+        snap = store.save_timeline(pid, tid, tl, reason="portal_chain configure")
+        return _text_res({
+            "ok": True,
+            "timelineId": tid,
+            "snapshotId": snap,
+            "durationSec": tl.total_duration_sec,
+            "nodeCount": len(cfg.nodes),
+        })
+
+    if tl.portal_chain is None or not tl.portal_chain.enabled:
+        raise ValueError(f"Tidslinjen '{tid}' har ingen aktiv portal_chain.")
+
+    skip_bridges = bool(args.get("skipMacroBridges", False))
+    if action == "preflight_sheet":
+        out_p = safe_subpath(root, "exports", f"{slugify(tid)}_portal_preflight.png")
+        store.assert_writable(pid, out_p, is_edit=False)
+        render_portal_preflight_sheet(
+            tl, idx.by_id(), root, out_p, skip_macro_bridges=skip_bridges,
+        )
+        return _text_res({"ok": True, "action": action, "outPng": str(out_p)})
+
+    if action == "transition_strip":
+        out_p = safe_subpath(root, "exports", f"{slugify(tid)}_portal_transitions.png")
+        store.assert_writable(pid, out_p, is_edit=False)
+        render_portal_transition_strip(
+            tl, idx.by_id(), root, out_p, skip_macro_bridges=skip_bridges,
+        )
+        return _text_res({"ok": True, "action": action, "outPng": str(out_p)})
+
+    raise ValueError(f"Ukendt portal_chain action: '{action}'.")
+
+
 def tool_export_interchange(args: dict) -> dict:
     store = _get_store()
     pid, tid = args["projectId"], args["timelineId"]
@@ -1531,6 +1579,12 @@ TOOLS = [
             "backend": {"type": "string", "enum": ["auto", "ollama", "heuristic"]},
             "model": {"type": "string"}, "minScore": {"type": "number"},
         }}, tool_narrative_qa),
+    ("portal_chain", "Konfigurér eller inspicér kontinuerlig 'infinite portal zoom'-sekvens (configure, preflight_sheet, transition_strip).", {
+        "type": "object", "required": ["action", "projectId", "timelineId"], "properties": {
+            "action": {"type": "string", "enum": ["configure", "preflight_sheet", "transition_strip"]},
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"},
+            "portalChain": {"type": "object"}, "skipMacroBridges": {"type": "boolean"},
+        }}, tool_portal_chain),
 ]
 
 FULL_TOOLS = TOOLS

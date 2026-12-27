@@ -111,6 +111,104 @@ def validate_timeline_qa(
     clips_map = index.by_id()
     layout = timeline.computed_v1_layout()
 
+    # 0. Portal-chain specifik QA (hvis aktiv)
+    if timeline.portal_chain is not None and timeline.portal_chain.enabled:
+        pc = timeline.portal_chain
+        for idx_n, node in enumerate(pc.nodes):
+            clip = clips_map.get(node.clip_id)
+            if clip is not None:
+                src_p = resolve_project_path(project_root, clip.source_path)
+                if not src_p.exists():
+                    issues.append(
+                        QAIssue(
+                            severity="error",
+                            code="missing_portal_source_file",
+                            message=f"Portal-node '{node.id}' mangler kildefil: {src_p}",
+                            target_id=node.id,
+                            time_sec=node.target_time_sec,
+                        )
+                    )
+            if node.depth_map_path:
+                dm_p = resolve_project_path(project_root, node.depth_map_path)
+                if not dm_p.exists():
+                    issues.append(
+                        QAIssue(
+                            severity="error",
+                            code="missing_portal_depth_map",
+                            message=f"Portal-node '{node.id}' mangler dybdekort: {dm_p}",
+                            target_id=node.id,
+                            time_sec=node.target_time_sec,
+                        )
+                    )
+            if node.portal is not None and idx_n < len(pc.nodes) - 1:
+                if node.portal.mask_shape == "custom_alpha" and node.portal.mask_path:
+                    mp = resolve_project_path(project_root, node.portal.mask_path)
+                    if not mp.exists():
+                        issues.append(
+                            QAIssue(
+                                severity="error",
+                                code="missing_portal_mask",
+                                message=f"Portal-node '{node.id}' mangler brugerdefineret maskefil: {mp}",
+                                target_id=node.id,
+                                time_sec=node.target_time_sec,
+                            )
+                        )
+                upscale = 1.0 / max(0.02, float(node.portal.portal_scale))
+                next_is_bridge = pc.nodes[idx_n + 1].role == "macro_bridge"
+                if upscale > 5.0 and not next_is_bridge:
+                    issues.append(
+                        QAIssue(
+                            severity="warning",
+                            code="portal_high_upscale",
+                            message=(
+                                f"Portal-node '{node.id}' opskaleres {upscale:.1f}x (> 5.0x) uden makro-bridge "
+                                f"mellemlag — overvej en 2K/4K makro-bridge for at undgå pixelering."
+                            ),
+                            target_id=node.id,
+                            time_sec=node.target_time_sec,
+                        )
+                    )
+                if (
+                    node.portal.anchor_x < 0.08
+                    or node.portal.anchor_x > 0.92
+                    or node.portal.anchor_y < 0.08
+                    or node.portal.anchor_y > 0.92
+                ):
+                    issues.append(
+                        QAIssue(
+                            severity="warning",
+                            code="portal_edge_proximity",
+                            message=(
+                                f"Portal-node '{node.id}' har anker ({node.portal.anchor_x:.2f}, {node.portal.anchor_y:.2f}) "
+                                f"tæt på billedkanten (< 8 % margen), hvilket begrænser retlinet centrering."
+                            ),
+                            target_id=node.id,
+                            time_sec=node.target_time_sec,
+                        )
+                    )
+                if clip is not None:
+                    from cutstudio.portal_chain import check_portal_cover_bounds
+
+                    oob_msg = check_portal_cover_bounds(
+                        clip.display_width,
+                        clip.display_height,
+                        timeline.width,
+                        timeline.height,
+                        node.portal.anchor_x,
+                        node.portal.anchor_y,
+                        node.portal.portal_scale,
+                    )
+                    if oob_msg is not None:
+                        issues.append(
+                            QAIssue(
+                                severity="error",
+                                code="portal_out_of_cover_bounds",
+                                message=f"Portal-node '{node.id}': {oob_msg}",
+                                target_id=node.id,
+                                time_sec=node.target_time_sec,
+                            )
+                        )
+
     # 1. Tjek eksistens af filer og video_override + flash frames + jump-cuts
     prev_seg = None
     prev_time = 0.0

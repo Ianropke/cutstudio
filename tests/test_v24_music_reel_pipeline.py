@@ -234,7 +234,7 @@ def test_e2e_beat_synced_reel_dual_export_and_mcp(tmp_path: Path, monkeypatch: p
     manifest_p = cel_dir / "cel_clips_manifest.json"
     manifest_p.write_text(json.dumps({"film_id": "reel_e2e", "clips": cel_clips}), encoding="utf-8")
 
-    # Verify MCP tool count (39) and call build_beat_synced_reel via JSON-RPC
+    # Verify MCP tool count (40) and call build_beat_synced_reel via JSON-RPC
     prev_prof = os.environ.get("STUDIO_MCP_PROFILE")
     os.environ["STUDIO_MCP_PROFILE"] = "full"
     try:
@@ -245,7 +245,7 @@ def test_e2e_beat_synced_reel_dual_export_and_mcp(tmp_path: Path, monkeypatch: p
         else:
             os.environ["STUDIO_MCP_PROFILE"] = prev_prof
     tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
-    assert len(tools) == 39
+    assert len(tools) == 40
     assert "build_beat_synced_reel" in tools
     assert "resolve_song_guide" in tools
 
