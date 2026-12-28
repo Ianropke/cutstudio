@@ -188,7 +188,7 @@ def test_beat_reel_consumes_cel_manifest_v11_cut_fx(tmp_path: Path) -> None:
     assert tl.v1_segments[1].transition_in == "whip_left"
     assert tl.v1_segments[1].output_stepped_fps == 10.0
 
-    # MCP tool count stays 39 with direction/directionPath support on build_beat_synced_reel
+    # MCP tool count is 40 (incl. portal_chain) with direction/directionPath support on build_beat_synced_reel
     import os
     prev_prof = os.environ.get("STUDIO_MCP_PROFILE")
     os.environ["STUDIO_MCP_PROFILE"] = "full"
@@ -199,6 +199,6 @@ def test_beat_reel_consumes_cel_manifest_v11_cut_fx(tmp_path: Path) -> None:
             os.environ.pop("STUDIO_MCP_PROFILE", None)
         else:
             os.environ["STUDIO_MCP_PROFILE"] = prev_prof
-    assert len(tlist) == 39
+    assert len(tlist) == 40
     by_name = {t["name"]: t for t in tlist}
     assert "direction" in by_name["build_beat_synced_reel"]["inputSchema"]["properties"]

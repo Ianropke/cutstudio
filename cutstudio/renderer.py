@@ -1371,78 +1371,103 @@ def render_timeline(
         raise ValueError("Ugyldig timeline.json:\n - " + "\n - ".join(errors))
 
     clips_map = index.by_id()
-    layout = timeline.computed_v1_layout()
+    has_portal_chain = timeline.portal_chain is not None and timeline.portal_chain.enabled
+    layout = [] if has_portal_chain else timeline.computed_v1_layout()
     total_dur = timeline.total_duration_sec
     look_filter = build_look_filter(timeline, project_root, proxy_fast=(eff_profile == "proxy"))
     can_stab = has_filter("vidstabdetect") and has_filter("vidstabtransform")
 
     cache = SegmentCache(project_root / ".segment_cache") if use_cache else None
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    n_segs = len(layout)
+    n_segs = len(timeline.portal_chain.nodes) if (has_portal_chain and timeline.portal_chain) else len(layout)
 
     with tempfile.TemporaryDirectory(prefix="cutstudio_render_") as tmpdir:
         tmp = Path(tmpdir)
-        seg_files: list[Path | None] = [None] * n_segs
         cache_hits = 0
-        pending_jobs: list[tuple[int, dict, str | None]] = []
+        cache_misses = 0
 
-        for idx_i, item in enumerate(layout):
-            seg = item["segment"]
-            clip = clips_map[seg.clip_id]
-            key = (
-                compute_segment_cache_key(
-                    seg, clip, timeline, clips_map, project_root, use_originals,
-                    render_profile=eff_profile, eff_w=eff_w, eff_h=eff_h, eff_fps=eff_fps,
-                )
-                if cache else None
+        if has_portal_chain:
+            from cutstudio.portal_chain import render_portal_chain_video
+
+            if progress_cb:
+                progress_cb("portal_chain", 0, 1, "Renderer kontinuerlig portal_chain...")
+            pc_res = render_portal_chain_video(
+                timeline,
+                clips_map,
+                project_root,
+                tmp / "v1_merged.mp4",
+                width=eff_w,
+                height=eff_h,
+                fps=eff_fps,
+                render_profile=eff_profile,
+                post_look_filter=look_filter,
+                video_encode_args=_video_encode_args(eff_profile, "10M"),
+                progress_cb=progress_cb,
             )
-            if key and (getattr(seg, "overlay_layers", None) or getattr(timeline, "visual_glue", None)):
-                extra_blob = json.dumps(
-                    {
-                        "ov": getattr(seg, "overlay_layers", None) or [],
-                        "vg": getattr(timeline, "visual_glue", None),
-                        "st": getattr(seg, "source_type", "video"),
-                        "pf": eff_profile,
-                    },
-                    sort_keys=True,
+            v1_merged = Path(pc_res["out_mp4"])
+            n_segs = len(pc_res["active_nodes"])
+            cache_misses = n_segs
+        else:
+            seg_files: list[Path | None] = [None] * n_segs
+            pending_jobs: list[tuple[int, dict, str | None]] = []
+
+            for idx_i, item in enumerate(layout):
+                seg = item["segment"]
+                clip = clips_map[seg.clip_id]
+                key = (
+                    compute_segment_cache_key(
+                        seg, clip, timeline, clips_map, project_root, use_originals,
+                        render_profile=eff_profile, eff_w=eff_w, eff_h=eff_h, eff_fps=eff_fps,
+                    )
+                    if cache else None
                 )
-                key = hashlib.sha256(f"{key}:{extra_blob}".encode("utf-8")).hexdigest()[:24]
-            cached_path = cache.get(key) if (cache and key) else None
-            if cached_path is not None:
-                seg_files[idx_i] = cached_path
-                cache_hits += 1
-            else:
-                pending_jobs.append((idx_i, item, key))
+                if key and (getattr(seg, "overlay_layers", None) or getattr(timeline, "visual_glue", None)):
+                    extra_blob = json.dumps(
+                        {
+                            "ov": getattr(seg, "overlay_layers", None) or [],
+                            "vg": getattr(timeline, "visual_glue", None),
+                            "st": getattr(seg, "source_type", "video"),
+                            "pf": eff_profile,
+                        },
+                        sort_keys=True,
+                    )
+                    key = hashlib.sha256(f"{key}:{extra_blob}".encode("utf-8")).hexdigest()[:24]
+                cached_path = cache.get(key) if (cache and key) else None
+                if cached_path is not None:
+                    seg_files[idx_i] = cached_path
+                    cache_hits += 1
+                else:
+                    pending_jobs.append((idx_i, item, key))
 
-        if progress_cb:
-            progress_cb("segments", cache_hits, n_segs, f"Cache hit: {cache_hits}/{n_segs} segmenter genbrugt.")
+            if progress_cb:
+                progress_cb("segments", cache_hits, n_segs, f"Cache hit: {cache_hits}/{n_segs} segmenter genbrugt.")
 
-        cache_misses = len(pending_jobs)
-        max_w = recommended_render_workers(workers, studio="cutstudio")
-        if pending_jobs:
-            def run_job(job: tuple[int, dict, str | None]) -> tuple[int, Path]:
-                idx_i, item, key = job
-                local_out = tmp / f"v1_{idx_i:03d}.mp4"
-                _render_single_v1_segment(
-                    idx_i, item, timeline, clips_map, project_root, use_originals, look_filter, can_stab, tmp, local_out,
-                    eff_w=eff_w, eff_h=eff_h, eff_fps=eff_fps, render_profile=eff_profile,
-                )
-                if cache and key:
-                    return idx_i, cache.put(key, local_out)
-                return idx_i, local_out
+            cache_misses = len(pending_jobs)
+            max_w = recommended_render_workers(workers, studio="cutstudio")
+            if pending_jobs:
+                def run_job(job: tuple[int, dict, str | None]) -> tuple[int, Path]:
+                    idx_i, item, key = job
+                    local_out = tmp / f"v1_{idx_i:03d}.mp4"
+                    _render_single_v1_segment(
+                        idx_i, item, timeline, clips_map, project_root, use_originals, look_filter, can_stab, tmp, local_out,
+                        eff_w=eff_w, eff_h=eff_h, eff_fps=eff_fps, render_profile=eff_profile,
+                    )
+                    if cache and key:
+                        return idx_i, cache.put(key, local_out)
+                    return idx_i, local_out
 
-            done_cnt = cache_hits
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_w, len(pending_jobs))) as pool:
-                for idx_i, res_path in pool.map(run_job, pending_jobs):
-                    seg_files[idx_i] = res_path
-                    done_cnt += 1
-                    if progress_cb:
-                        progress_cb("segments", done_cnt, n_segs, f"Renderet segment {done_cnt}/{n_segs}")
+                done_cnt = cache_hits
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_w, len(pending_jobs))) as pool:
+                    for idx_i, res_path in pool.map(run_job, pending_jobs):
+                        seg_files[idx_i] = res_path
+                        done_cnt += 1
+                        if progress_cb:
+                            progress_cb("segments", done_cnt, n_segs, f"Renderet segment {done_cnt}/{n_segs}")
 
-        resolved_seg_files = [p for p in seg_files if p is not None]
-        if progress_cb:
-            progress_cb("merge", n_segs, n_segs, "Sammenkæder V1-spor og klargør lydmix...")
-        v1_merged = merge_v1_segments(resolved_seg_files, layout, eff_fps, tmp / "v1_merged.mp4", render_profile=eff_profile)
+            resolved_seg_files = [p for p in seg_files if p is not None]
+            if progress_cb:
+                progress_cb("merge", n_segs, n_segs, "Sammenkæder V1-spor og klargør lydmix...")
+            v1_merged = merge_v1_segments(resolved_seg_files, layout, eff_fps, tmp / "v1_merged.mp4", render_profile=eff_profile)
 
         # 2. Udtræk kildelyd med J/L-cut offsets + A1 VO / A2 SFX / A3 Musik
         audio_tracks: list[tuple[Path, float, float, float, float, float, str | None, str]] = []

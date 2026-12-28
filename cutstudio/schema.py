@@ -286,6 +286,157 @@ class Marker(BaseModel):
     color: str = "#6E5075"
 
 
+class PortalReflectionConfig(BaseModel):
+    """Valgfri refleksions-overgang: starter som screen/lighten ved lav skala og fader til normal."""
+
+    enabled: bool = False
+    mode: Literal["screen", "lighten"] = "screen"
+    min_opacity: float = Field(default=0.30, ge=0.0, le=1.0)
+    fade_start_screen_frac: float = Field(default=0.15, ge=0.02, le=0.95)
+    fade_end_screen_frac: float = Field(default=0.50, ge=0.05, le=1.0)
+
+    @model_validator(mode="after")
+    def check_fade_range(self) -> "PortalReflectionConfig":
+        if self.fade_end_screen_frac <= self.fade_start_screen_frac:
+            raise ValueError(
+                f"PortalReflectionConfig: fade_end_screen_frac ({self.fade_end_screen_frac}) "
+                f"skal være større end fade_start_screen_frac ({self.fade_start_screen_frac})."
+            )
+        return self
+
+
+class PortalSpec(BaseModel):
+    """Portalkoordinater i kildebilledets normaliserede rum [0..1] for overgang til næste lag."""
+
+    kind: Literal["pupil", "sunglasses", "glass", "window", "doorway", "luma", "screen", "custom"] = "pupil"
+    anchor_x: float = Field(default=0.5, ge=0.02, le=0.98)
+    anchor_y: float = Field(default=0.5, ge=0.02, le=0.98)
+    portal_scale: float = Field(default=0.22, ge=0.02, le=0.65)
+    aspect_ratio_xy: float = Field(default=1.0, ge=0.25, le=4.0)
+    rotation_deg: float = Field(default=0.0, ge=-180.0, le=180.0)
+    mask_shape: Literal["ellipse", "circle", "rect", "custom_alpha", "full_dissolve"] = "ellipse"
+    mask_path: str | None = None
+    aperture_mask_path: str | None = None
+    occlusion_mask_path: str | None = None
+    exit_alpha_fade: bool = True
+    feather_px: float = Field(default=28.0, ge=0.0, le=200.0)
+    reflection_blend: PortalReflectionConfig = Field(default_factory=PortalReflectionConfig)
+
+
+class PortalNode(BaseModel):
+    """Ét lag i en kontinuerlig portal_chain (foto, 2.5D-foto, makro-bridge, Live Photo eller 3D-videobro)."""
+
+    id: str
+    clip_id: str
+    role: Literal["photo", "macro_bridge", "video_bridge", "live_photo"] = "photo"
+    optional_in_animatic: bool = False
+    target_time_sec: float | None = Field(default=None, ge=0.0)
+    portal: PortalSpec | None = None
+    focus_x: float | None = Field(default=None, ge=0.0, le=1.0)
+    focus_y: float | None = Field(default=None, ge=0.0, le=1.0)
+    depth_map_path: str | None = None
+    depth_parallax_strength: float = Field(default=0.0, ge=0.0, le=0.08)
+    video_in_sec: float = Field(default=0.0, ge=0.0)
+    video_out_sec: float | None = Field(default=None, gt=0.0)
+    video_speed: float = Field(default=1.0, gt=0.1, le=4.0)
+    video_tail_speed_mult: float = Field(default=1.0, ge=1.0, le=3.5)
+    video_tail_start_frac: float = Field(default=0.68, ge=0.30, le=0.95)
+    entry_zoom_scale: float = Field(default=1.0, ge=1.0, le=2.0)
+    exit_zoom_scale: float = Field(default=1.0, ge=1.0, le=2.0)
+    zoom_pivot_y: float = Field(default=0.5, ge=0.05, le=0.95)
+    zoom_ease: Literal["linear", "ease_in", "ease_in_cubic", "ease_out", "ease_in_out"] = "linear"
+    crossfade_in_sec: float = Field(default=0.0, ge=0.0, le=1.0)
+    crossfade_follow_motion: bool = True
+    luma_offset: float = Field(default=0.0, ge=-40.0, le=40.0)
+    contrast_scale: float = Field(default=1.0, ge=0.6, le=1.5)
+    note: str | None = None
+
+
+class PortalBeatPulse(BaseModel):
+    """Blød musikalsk hastighedsmodulation på dybdekurven Z(t) (uden kameraet stopper)."""
+
+    enabled: bool = False
+    bpm: float = Field(default=84.0, ge=30.0, le=240.0)
+    offset_sec: float = Field(default=0.0, ge=0.0)
+    amplitude: float = Field(default=0.06, ge=0.0, le=0.25)
+
+
+class PortalDepthCurve(BaseModel):
+    """Global dybdekurve-opsætning for portal_chain."""
+
+    easing: Literal["linear_log", "smooth_log", "c1_hermite"] = "linear_log"
+    intro_hold_sec: float = Field(default=0.0, ge=0.0, le=15.0)
+    outro_ma_hold_sec: float = Field(default=0.0, ge=0.0, le=15.0)
+    outro_ease_out_scale: float = Field(default=0.05, ge=0.0, le=0.25)
+    outro_match_velocity: bool = False
+    beat_pulse: PortalBeatPulse = Field(default_factory=PortalBeatPulse)
+
+
+class PortalPostFxConfig(BaseModel):
+    """Skærmrums-effekter der påføres EFTER zoom-transform for ensartet analog tekstur."""
+
+    grain_amount: float = Field(default=0.03, ge=0.0, le=0.20)
+    grain_size_px: Literal[1, 2] = 2
+    halation_amount: float = Field(default=0.0, ge=0.0, le=0.80)
+    halation_threshold: float = Field(default=0.78, ge=0.30, le=0.99)
+    halation_radius_px: float = Field(default=14.0, ge=2.0, le=60.0)
+    vignette_amount: float = Field(default=0.14, ge=0.0, le=0.75)
+    color_bridge_strength: float = Field(default=0.0, ge=0.0, le=0.80)
+    tunnel_depth_shadow: float = Field(default=0.45, ge=0.0, le=0.90)
+    foreground_exit_blur_px: float = Field(default=3.0, ge=0.0, le=12.0)
+    resample_quality: Literal["bilinear", "bicubic", "lanczos"] = "lanczos"
+    radial_motion_blur: float = Field(default=0.0, ge=0.0, le=1.0)
+    camera_micro_float: float = Field(default=0.0, ge=0.0, le=1.0)
+    film_grade_preset: Literal["none", "boc_16mm"] = "none"
+    chromatic_aberration_px: float = Field(default=0.0, ge=0.0, le=4.0)
+
+
+class PortalMemoryConfig(BaseModel):
+    """Apple M1 8 GB RAM-sikring: sliding-window lagcache og kilde-opskaleringsloft."""
+
+    max_resident_layers: int = Field(default=3, ge=2, le=4)
+    max_source_long_edge_px: int = Field(default=3840, ge=720, le=8192)
+
+
+class PortalChainConfig(BaseModel):
+    """Deklarativ konfiguration for kontinuerlig 'infinite portal zoom'-sekvens på V1."""
+
+    enabled: bool = True
+    duration_sec: float = Field(gt=0.0)
+    skip_macro_bridges_in_proxy: bool = True
+    allow_nested_grandchild: bool = False
+    depth_curve: PortalDepthCurve = Field(default_factory=PortalDepthCurve)
+    post_fx: PortalPostFxConfig = Field(default_factory=PortalPostFxConfig)
+    memory: PortalMemoryConfig = Field(default_factory=PortalMemoryConfig)
+    nodes: list[PortalNode] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_nodes(self) -> "PortalChainConfig":
+        if not self.enabled:
+            return self
+        if len(self.nodes) < 2:
+            raise ValueError("portal_chain kræver mindst 2 noder, når enabled=True.")
+        seen_ids: set[str] = set()
+        prev_t: float | None = None
+        for node in self.nodes:
+            if node.id in seen_ids:
+                raise ValueError(f"Duplikeret portal_chain node-id: '{node.id}'.")
+            seen_ids.add(node.id)
+            if node.target_time_sec is not None:
+                if prev_t is not None and node.target_time_sec <= prev_t:
+                    raise ValueError(
+                        f"Portal-node '{node.id}': target_time_sec ({node.target_time_sec}) "
+                        f"skal være strengt stigende efter {prev_t}."
+                    )
+                if node.target_time_sec > self.duration_sec + 1e-3:
+                    raise ValueError(
+                        f"Portal-node '{node.id}': target_time_sec ({node.target_time_sec}) "
+                        f"overstiger duration_sec ({self.duration_sec})."
+                    )
+                prev_t = node.target_time_sec
+        return self
+
+
 ASPECT_DIMENSIONS: dict[str, tuple[int, int]] = {
     "16:9": (1920, 1080),
     "9:16": (1080, 1920),
@@ -325,6 +476,7 @@ class Timeline(BaseModel):
     beat_map_path: str | None = None
     visual_glue: dict[str, Any] | None = None
     ducking_config: dict[str, Any] | None = None
+    portal_chain: PortalChainConfig | None = None
 
     @field_validator("fps")
     @classmethod
@@ -374,6 +526,8 @@ class Timeline(BaseModel):
     def total_duration_sec(self) -> float:
         layout = self.computed_v1_layout()
         v1_end = layout[-1]["timeline_end"] if layout else 0.0
+        if self.portal_chain is not None and self.portal_chain.enabled:
+            v1_end = max(v1_end, quantize_to_fps(float(self.portal_chain.duration_sec), self.fps))
         title_end = max((t.start_sec + t.duration_sec for t in self.v2_titles), default=0.0)
         ov_end = max((o.start_sec + o.duration_sec for o in self.v2_overlays), default=0.0)
         return max(v1_end, title_end, ov_end)
@@ -450,9 +604,17 @@ def validate_timeline_against_index(timeline: Timeline, index: ClipsIndex) -> li
     """Returnér en liste af fejlbeskeder; tom liste betyder fuldt gyldig tidslinje."""
     errors: list[str] = []
     clips_map = index.by_id()
-    if not timeline.v1_segments:
+    has_portal_chain = timeline.portal_chain is not None and timeline.portal_chain.enabled
+    if not timeline.v1_segments and not has_portal_chain:
         errors.append("Tidslinjen har ingen klip på V1.")
         return errors
+
+    if has_portal_chain and timeline.portal_chain is not None:
+        if len(timeline.portal_chain.nodes) < 2:
+            errors.append("portal_chain kræver mindst 2 noder.")
+        for node in timeline.portal_chain.nodes:
+            if node.clip_id not in clips_map:
+                errors.append(f"Portal-node '{node.id}' refererer til ukendt clip_id '{node.clip_id}'.")
 
     for seg in timeline.v1_segments:
         clip = clips_map.get(seg.clip_id)
