@@ -283,4 +283,12 @@ def test_cutstudio_travel_audio_ducking_fallback_and_dual_export(tmp_path: Path)
     drop_db = db_pre - db_during
     recovery_diff = abs(db_pre - db_after)
     assert 7.5 <= drop_db <= 16.0, f"Expected ~10-12 dB ducking drop, got {drop_db:.2f} dB (pre={db_pre:.2f}, during={db_during:.2f})"
-    assert recovery_diff <= 3.0, f"Expected recovery after VO, pre={db_pre:.2f}, after={db_after:.2f}"
+    if recovery_diff > 3.0:
+        slices = {
+            f"{a:.1f}-{b:.1f}": _volumedetect_band_db(prev_mp4, a, b, center_hz=220.0)
+            for a, b in ((2.6, 3.0), (3.0, 3.4), (3.4, 3.8))
+        }
+        raise AssertionError(
+            f"Expected recovery after VO, pre={db_pre:.2f}, during={db_during:.2f}, after={db_after:.2f}, "
+            f"dur={info_prev['duration_sec']}, slices={slices}"
+        )

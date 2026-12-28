@@ -20,7 +20,7 @@ from cutstudio.audio_mix import sidechain_compress_params, synth_sfx_wav
 from cutstudio.cache import SegmentCache, compute_segment_cache_key
 from cutstudio.direction import normalize_render_profile, resolve_render_target
 from cutstudio.inspect import resolve_project_path
-from cutstudio.media_bin import get_ffmpeg_bin, get_ffprobe_bin, has_filter
+from cutstudio.media_bin import get_ffmpeg_bin, get_ffprobe_bin, h264_encode_args, has_filter
 from cutstudio.schema import (
     ClipEntry,
     ClipsIndex,
@@ -91,7 +91,7 @@ def _eval_zoom_ease(ease: str, u: float) -> float:
 def _video_encode_args(render_profile: str = "master", bitrate: str = "8M") -> list[str]:
     if normalize_render_profile(render_profile) == "proxy":
         return ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-pix_fmt", "yuv420p"]
-    return ["-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", bitrate, "-pix_fmt", "yuv420p"]
+    return h264_encode_args(bitrate=bitrate, crf=18, preset="veryfast")
 
 
 def _scale_title_card_for_target(card: TitleCard, src_w: int, dst_w: int) -> TitleCard:
@@ -551,6 +551,8 @@ def load_title_font(size: int, font_family: str = "futura_bold") -> ImageFont.Fr
     candidates = fam_map.get(font_family, fam_map["futura_bold"]) + [
         ("/System/Library/Fonts/Avenir Next.ttc", 0),
         ("/System/Library/Fonts/Helvetica.ttc", 0),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
     ]
     for fp, idx in candidates:
         if Path(fp).exists():
@@ -1698,7 +1700,7 @@ def render_timeline(
             for a_idx, (wav_p, start_sec, gain_db, fade_in, fade_out, dur_sec, kf_filter, role_tag) in enumerate(audio_tracks):
                 cmd += ["-i", str(wav_p)]
                 delay_ms = max(0, int(round(start_sec * 1000)))
-                chain = [f"aformat=sample_rates=48000:channel_layouts=stereo", f"volume={gain_db:.2f}dB"]
+                chain = [f"aformat=sample_rates=48000:channel_layouts=stereo", "asetpts=PTS-STARTPTS", f"volume={gain_db:.2f}dB"]
                 if kf_filter:
                     chain.append(kf_filter)
                 if fade_in > 0:
@@ -1733,7 +1735,7 @@ def render_timeline(
                     )
                 else:
                     filter_parts.append(
-                        f"{''.join(mus_labels)}amix=inputs={len(mus_labels)}:duration=longest:normalize=0,"
+                        f"{''.join(mus_labels)}amix=inputs={len(mus_labels)}:duration=longest:dropout_transition=0:normalize=0,"
                         f"aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f}[mus]"
                     )
                 if len(sc_trig_labels) == 1:
@@ -1742,7 +1744,7 @@ def render_timeline(
                     )
                 else:
                     filter_parts.append(
-                        f"{''.join(sc_trig_labels)}amix=inputs={len(sc_trig_labels)}:duration=longest:normalize=0,"
+                        f"{''.join(sc_trig_labels)}amix=inputs={len(sc_trig_labels)}:duration=longest:dropout_transition=0:normalize=0,"
                         f"aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f}[sc_raw]"
                     )
                 filter_parts.append("[sc_raw]asplit=2[sc_key][sc_mix]")
@@ -1750,14 +1752,15 @@ def render_timeline(
                     f"[mus][sc_key]sidechaincompress=threshold={sc_p['threshold']:.6f}:ratio={sc_p['ratio']:.3f}"
                     f":attack={sc_p['attack']:.2f}:release={sc_p['release']:.2f}:knee={sc_p['knee']:.3f}:detection={sc_p['detection']}[mus_ducked]"
                 )
-                final_inputs = ["[mus_ducked]", "[sc_mix]", *other_labels]
+                extra_other = [lbl for lbl in other_labels if lbl != f"[{base_a_idx}:a]"]
+                final_inputs = ["[mus_ducked]", "[sc_mix]", *extra_other]
                 if use_loudnorm:
                     filter_parts.append(
-                        f"{''.join(final_inputs)}amix=inputs={len(final_inputs)}:duration=first:normalize=0,loudnorm=I={eff_lufs:.1f}:TP=-1.5:LRA=11,alimiter=limit=0.95[a_out]"
+                        f"{''.join(final_inputs)}amix=inputs={len(final_inputs)}:duration=first:dropout_transition=0:normalize=0,loudnorm=I={eff_lufs:.1f}:TP=-1.5:LRA=11,alimiter=limit=0.95[a_out]"
                     )
                 else:
                     filter_parts.append(
-                        f"{''.join(final_inputs)}amix=inputs={len(final_inputs)}:duration=first:normalize=0,alimiter=limit=0.95[a_out]"
+                        f"{''.join(final_inputs)}amix=inputs={len(final_inputs)}:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[a_out]"
                     )
             elif len(mix_labels) == 1:
                 if use_loudnorm:

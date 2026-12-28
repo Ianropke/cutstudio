@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 FFMPEG_FULL_BIN = Path("/opt/homebrew/opt/ffmpeg-full/bin")
@@ -55,6 +56,32 @@ def has_filter(name: str) -> bool:
     return name in get_supported_filters()
 
 
+@functools.lru_cache(maxsize=1)
+def has_videotoolbox() -> bool:
+    """Returnér True kun på macOS når FFmpeg har h264_videotoolbox-encoderen tilgængelig."""
+    if sys.platform != "darwin":
+        return False
+    res = subprocess.run(
+        [get_ffmpeg_bin(), "-hide_banner", "-encoders"],
+        capture_output=True,
+        text=True,
+    )
+    return res.returncode == 0 and "h264_videotoolbox" in (res.stdout or "")
+
+
+def h264_encode_args(
+    bitrate: str = "8M",
+    *,
+    crf: int = 18,
+    preset: str = "veryfast",
+    allow_hw: bool = True,
+) -> list[str]:
+    """Returnér H.264-encoderargumenter med automatisk fallback til libx264 uden for macOS."""
+    if allow_hw and has_videotoolbox():
+        return ["-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", bitrate, "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-preset", preset, "-crf", str(int(crf)), "-pix_fmt", "yuv420p"]
+
+
 def probe_media(path: Path) -> dict:
     """Kør ffprobe på en mediefil og returnér parset JSON med format + streams."""
     cmd = [
@@ -76,6 +103,8 @@ def find_monospace_font() -> str | None:
         "/System/Library/Fonts/Menlo.ttc",
         "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
         "/System/Library/Fonts/Helvetica.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
     ]
     for fp in candidates:
         if Path(fp).exists():

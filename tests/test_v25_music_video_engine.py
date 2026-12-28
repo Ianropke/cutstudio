@@ -17,6 +17,7 @@ from cutstudio.beats import build_beat_map
 from cutstudio.cache import compute_segment_cache_key
 from cutstudio.direction import evaluate_beat_context, validate_direction
 from cutstudio.project_store import ProjectStore
+from cutstudio.media_bin import get_ffmpeg_bin, h264_encode_args
 from cutstudio.renderer import probe_media_streams, render_timeline
 from cutstudio.schema import (
     ClipEntry,
@@ -33,9 +34,9 @@ def _make_moving_mp4(path: Path, w: int = 360, h: int = 640, fps: int = 30, n_fr
     path.parent.mkdir(parents=True, exist_ok=True)
     proc = subprocess.Popen(
         [
-            "ffmpeg", "-y", "-v", "error",
+            get_ffmpeg_bin(), "-y", "-v", "error",
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "pipe:0",
-            "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "4M", "-pix_fmt", "yuv420p", str(path),
+            *h264_encode_args(bitrate="4M", crf=20, preset="ultrafast"), str(path),
         ],
         stdin=subprocess.PIPE,
     )

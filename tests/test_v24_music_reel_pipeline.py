@@ -17,6 +17,7 @@ import mcp_server
 from cutstudio.beat_reel import build_beat_synced_timeline, export_dual_reel
 from cutstudio.beats import build_beat_map
 from cutstudio.ingest import ingest_directory
+from cutstudio.media_bin import get_ffmpeg_bin, h264_encode_args
 from cutstudio.project_store import ProjectStore
 from cutstudio.qa import validate_timeline_qa
 from cutstudio.renderer import probe_media_streams, render_timeline
@@ -118,9 +119,9 @@ def _make_patterned_9x16_clip(out_mp4: Path, width: int = 1080, height: int = 19
     fg = fg_colors[idx % len(fg_colors)]
 
     cmd = [
-        "ffmpeg", "-y", "-v", "error",
+        get_ffmpeg_bin(), "-y", "-v", "error",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", str(fps), "-i", "pipe:0",
-        "-an", "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "6M", "-pix_fmt", "yuv420p", str(out_mp4),
+        "-an", *h264_encode_args(bitrate="6M", crf=20, preset="ultrafast"), str(out_mp4),
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdin is not None
