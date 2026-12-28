@@ -882,6 +882,89 @@ def test_per_node_tone_matching_and_symmetric_micro_float_exit(tmp_path: Path) -
         cache.close_all()
 
 
+def test_extract_sequential_node_end_frame_zero_ss_drift(tmp_path: Path) -> None:
+    """Verificér at extract_sequential_node_end_frame udtrækker eksakt 0.00-MAE overgangsframe sekventielt uden -ss drift."""
+    import subprocess
+    from cutstudio.inspect import get_ffmpeg_bin
+    from cutstudio.portal_chain import (
+        composite_portal_frame,
+        compute_effective_node_depths,
+        compute_node_depths,
+        compute_node_times,
+        extract_sequential_node_end_frame,
+        resolve_active_nodes,
+    )
+
+    raw_dir = tmp_path / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    # 1.5s bevægelig kildevideo (testsrc2) afspillet ved 0.80x over 1.0s
+    live_mp4 = raw_dir / "vfr_like_live.mp4"
+    subprocess.run(
+        [
+            get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=180x320:rate=30:duration=1.5",
+            "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", str(live_mp4),
+        ],
+        check=True,
+    )
+    clip = ClipEntry(
+        clip_id="v_live", media_type="video", source_path="raw/vfr_like_live.mp4",
+        duration_sec=1.5, width=180, height=320, display_width=180, display_height=320,
+        orientation="vertical", fps=30.0, avg_fps=30.0,
+    )
+    node_live = PortalNode(
+        id="n_live", clip_id="v_live", role="live_photo", target_time_sec=0.0,
+        video_in_sec=0.1, video_out_sec=1.4, video_speed=0.80,
+        entry_zoom_scale=1.0, exit_zoom_scale=1.0,
+    )
+    anchor_png = raw_dir / "n_live_end_seq.png"
+    extracted = extract_sequential_node_end_frame(node_live, clip, 1.0, tmp_path, 180, 320, fps=24.0, out_path=anchor_png)
+    assert anchor_png.exists()
+
+    idx = ClipsIndex(
+        generated_at="2026-12-28T09:00:00Z",
+        clips=[
+            clip,
+            ClipEntry(
+                clip_id="s_ext", media_type="image", source_path="raw/n_live_end_seq.png",
+                duration_sec=5.0, width=180, height=320, display_width=180, display_height=320,
+                orientation="vertical", fps=24.0, avg_fps=24.0,
+            ),
+        ],
+    )
+    clips_map = idx.by_id()
+    cfg = PortalChainConfig(
+        duration_sec=1.5,
+        post_fx=PortalPostFxConfig(grain_amount=0.0, halation_amount=0.0, vignette_amount=0.0, camera_micro_float=0.0),
+        nodes=[
+            node_live,
+            PortalNode(id="n_ext", clip_id="s_ext", role="photo", target_time_sec=1.0, crossfade_in_sec=0.08),
+        ],
+    )
+    nodes = resolve_active_nodes(cfg)
+    times = compute_node_times(nodes, compute_node_depths(nodes), 1.5, cfg.depth_curve)
+    eff_depths = compute_effective_node_depths(nodes, clips_map, 180, 320)
+    cache = SlidingWindowImageCache(max_resident=2, max_long_edge=640, target_aspect=(180, 320))
+    vr = VideoNodeReader()
+    try:
+        # Kør sekventielt hele vejen frem til overgangen ved f=24 (t=1.000s) og f=25 (t=1.0417s)
+        f_handoff = None
+        for i in range(26):
+            fr = composite_portal_frame(
+                i / 24.0, i, nodes, times, eff_depths, cfg, clips_map, tmp_path, cache,
+                180, 320, proxy_fast=True, video_reader=vr, sequential_video=True,
+            )
+            if i == 24:
+                f_handoff = fr
+        assert f_handoff is not None
+        mae = float(np.abs(f_handoff.astype(np.float32) - extracted.astype(np.float32)).mean())
+        assert mae < 0.01, f"Sekventiel 2.5D-ankerframe burde matche med 0.00 MAE uden -ss drift, fik MAE={mae:.3f}"
+    finally:
+        vr.close()
+        cache.close_all()
+
+
+
 
 
 

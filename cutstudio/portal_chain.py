@@ -1971,6 +1971,9 @@ def composite_portal_frame(
         if seg_k > 0 and cur_node.crossfade_in_sec > 1e-4 and local_t < cur_node.crossfade_in_sec:
             prev_node = nodes[seg_k - 1]
             prev_dur = max(0.05, node_times[seg_k] - node_times[seg_k - 1])
+            # Når cur_node er et foto (2.5D-forlængelse), rører cur_node ikke video_reader -> behold sekventiel pipe
+            # på prev_node (Live Photo) så VFR-klip ALDRIG falder tilbage til -ss drift under crossfaden!
+            prev_seq = bool(sequential_video and cur_node.role == "photo")
             prev_u8, prev_vel = _render_single_hybrid_node(
                 prev_node,
                 clips_map[prev_node.clip_id],
@@ -1985,7 +1988,7 @@ def composite_portal_frame(
                 out_h,
                 fps=fps,
                 proxy_fast=proxy_fast,
-                sequential_video=False,
+                sequential_video=prev_seq,
             )
             # Synkron moving crossfade: med-skalér + 2.5D-warp udgående slutframe eksakt som indgående foto
             # -> 0.0 px relativ drift (0 dobbeltsko) OG 0 stop-go-pause!
@@ -2377,3 +2380,57 @@ def extract_gate3_transition_strips(
         "combined_png": str(combined_png),
         "strips": strips,
     }
+
+
+def extract_sequential_node_end_frame(
+    node: PortalNode,
+    clip: ClipEntry,
+    seg_dur_sec: float,
+    project_root: Path,
+    out_w: int,
+    out_h: int,
+    *,
+    fps: float = 24.0,
+    out_path: Path | None = None,
+) -> np.ndarray:
+    """Udtræk den eksakte sekventielle VFR-slutframe fra VideoNodeReader til 2.5D-forlængelse (0.00 MAE, nul -ss drift).
+
+    Kører præcis samme sekventielle FFmpeg-pipe (inkl. Display P3/HDR -> BT.709 og slow-mo setpts) som under
+    render_portal_chain_video frem til overgangsframen idx = round(seg_dur_sec * fps), så en efterfølgende
+    photo-node matcher 1:1 uden manuel video_speed-kalibrering.
+    """
+    src_path = resolve_project_path(project_root, clip.source_path)
+    fx = node.focus_x if node.focus_x is not None else (node.portal.anchor_x if node.portal else 0.5)
+    fy = node.focus_y if node.focus_y is not None else (node.portal.anchor_y if node.portal else 0.5)
+    n_frames = max(1, int(round(max(0.05, float(seg_dur_sec)) * float(fps))))
+
+    reader = VideoNodeReader()
+    try:
+        frame: np.ndarray | None = None
+        for idx in range(n_frames + 1):
+            frame = reader.get_frame(
+                src_path,
+                clip.display_width,
+                clip.display_height,
+                out_w,
+                out_h,
+                local_t_sec=idx / float(fps),
+                video_in_sec=float(node.video_in_sec),
+                video_out_sec=node.video_out_sec,
+                video_speed=float(node.video_speed),
+                out_fps=float(fps),
+                focus_x=fx,
+                focus_y=fy,
+                sequential=True,
+                seg_dur_sec=float(seg_dur_sec),
+                tail_speed_mult=float(node.video_tail_speed_mult),
+                tail_start_frac=float(node.video_tail_start_frac),
+                src_fps=float(clip.fps),
+            )
+        assert frame is not None
+        if out_path is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(frame, mode="RGB").save(out_path)
+        return frame
+    finally:
+        reader.close()
