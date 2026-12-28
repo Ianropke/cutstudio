@@ -222,11 +222,17 @@ class VideoNodeReader:
                         f"format=gbrpf32le,colorspace=all=bt709:iprimaries={in_p}:ispace={in_s}:trc=linear:fast=0,"
                         "tonemap=hable:desat=0,colorspace=all=bt709:trc=bt709:fast=0,"
                     )
-                elif prim in ("smpte432", "bt2020") or cspace in ("smpte170m", "bt2020nc"):
-                    # Apple Display P3 (smpte432) / wide-gamut SDR Live Photo -> eksplicit BT.709 SDR
-                    in_p = prim if prim in ("smpte432", "bt2020", "bt709", "smpte170m") else "bt709"
-                    in_t = trc if trc in ("bt709", "smpte170m", "iec61966-2-1", "gamma22") else "bt709"
-                    in_s = "bt2020ncl" if cspace == "bt2020nc" else (cspace if cspace in ("bt709", "smpte170m", "bt470bg") else "bt709")
+                elif prim in ("smpte432", "bt2020"):
+                    # Apple Display P3 (smpte432) / wide-gamut BT.2020 SDR Live Photo -> eksplicit BT.709 SDR.
+                    # Standard SDR-video (fx Google Flow smpte170m + iec61966-2-1) har allerede BT.709/sRGB-primærer
+                    # og må IKKE gennem itrc=iec61966-2-1->trc=bt709, som mørkner mellemtoner med ~11 luma.
+                    in_p = prim
+                    in_t = "bt709" if trc in ("", "unknown", "iec61966-2-1") else (
+                        trc if trc in ("bt709", "smpte170m", "gamma22") else "bt709"
+                    )
+                    in_s = "bt2020ncl" if cspace == "bt2020nc" else (
+                        cspace if cspace in ("bt709", "smpte170m", "bt470bg") else "bt709"
+                    )
                     vf_prefix = f"colorspace=all=bt709:iprimaries={in_p}:itrc={in_t}:ispace={in_s}:fast=0,"
         except Exception:
             vf_prefix = ""
@@ -362,10 +368,11 @@ class VideoNodeReader:
             cmd = [get_ffmpeg_bin(), "-hide_banner", "-loglevel", "error"]
             if video_in_sec > 1e-4:
                 cmd += ["-ss", f"{float(video_in_sec):.4f}"]
-            cmd += ["-i", str(video_path)]
             if video_out_sec is not None:
                 seg_src_dur = max(0.05, float(video_out_sec) - float(video_in_sec))
-                cmd += ["-t", f"{seg_src_dur:.4f}"]
+                # -t FØR -i begrænser input-varigheden, så slow-mo setpts=(PTS-STARTPTS)/speed ikke afskæres for tidligt!
+                cmd += ["-t", f"{seg_src_dur + 0.08:.4f}"]
+            cmd += ["-i", str(video_path)]
             cmd += ["-an", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
             self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             self._active_key = pkey
@@ -1972,13 +1979,22 @@ def composite_portal_frame(
             )
             # Synkron moving crossfade: med-skalér + 2.5D-warp udgående slutframe eksakt som indgående foto
             # -> 0.0 px relativ drift (0 dobbeltsko) OG 0 stop-go-pause!
+            # NB: prev_u8 matcher allerede cur_node ved u=0 (skala=entry_zoom_scale), så vi anvender KUN
+            # den relative zoom-delta (1.0 -> exit/entry) for at undgå 1-frame dobbelt-zoom når entry > 1.0!
             if cur_node.crossfade_follow_motion and cur_node.role == "photo":
                 cur_fx = cur_node.focus_x if cur_node.focus_x is not None else (cur_node.portal.anchor_x if cur_node.portal else 0.5)
                 cur_fy = cur_node.focus_y if cur_node.focus_y is not None else (cur_node.portal.anchor_y if cur_node.portal else 0.5)
                 u_cf = max(0.0, min(1.0, local_t / max(1e-4, seg_dur)))
                 res_f = _pil_resample(cfg.post_fx.resample_quality, proxy_fast=proxy_fast)
+                s0_cur = max(1.0, float(cur_node.entry_zoom_scale))
+                s1_cur = max(1.0, float(cur_node.exit_zoom_scale))
+                rel_node = (
+                    cur_node.model_copy(update={"entry_zoom_scale": 1.0, "exit_zoom_scale": max(1.0, s1_cur / s0_cur)})
+                    if s0_cur > 1.0005
+                    else cur_node
+                )
                 prev_u8 = _apply_node_motion_pass(
-                    prev_u8, cur_node, u_cf, t_sec, cfg, project_root, out_w, out_h, cur_fx, cur_fy, res_f, proxy_fast=proxy_fast
+                    prev_u8, rel_node, u_cf, t_sec, cfg, project_root, out_w, out_h, cur_fx, cur_fy, res_f, proxy_fast=proxy_fast
                 )
             w_in = _smoothstep(local_t / float(cur_node.crossfade_in_sec))
             blended = prev_u8.astype(np.float32) * (1.0 - w_in) + frame_u8.astype(np.float32) * w_in

@@ -693,30 +693,151 @@ def test_tail_warp_monotonic_and_zoom_pivot_y_preserves_top_headroom() -> None:
 
 
 def test_video_node_reader_display_p3_and_hdr_color_management(tmp_path: Path) -> None:
-    """Verificér at VideoNodeReader detekterer Display P3 (smpte432) -> BT.709 og dekoder uden fejl."""
+    """Verificér at VideoNodeReader konverterer Display P3 (smpte432) -> BT.709 men IKKE mørkner standard SDR smpte170m."""
     import subprocess
     from cutstudio.inspect import get_ffmpeg_bin
 
     p3_mp4 = tmp_path / "live_p3.mp4"
+    sdr_mp4 = tmp_path / "flow_sdr.mp4"
     subprocess.run(
         [
             get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
             "-f", "lavfi", "-i", "color=c=0xCC6633:s=240x320:r=30:d=0.5",
             "-c:v", "libx264", "-pix_fmt", "yuv420p",
-            "-color_primaries", "smpte432", "-color_trc", "bt709", "-colorspace", "smpte170m",
+            "-bsf:v", "h264_metadata=colour_primaries=12:transfer_characteristics=1:matrix_coefficients=1",
             str(p3_mp4),
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=0x808080:s=240x320:r=24:d=0.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-color_trc", "iec61966-2-1", "-colorspace", "smpte170m",
+            str(sdr_mp4),
         ],
         check=True,
     )
     reader = VideoNodeReader()
     try:
-        prefix = reader._probe_color_prefix_vf(p3_mp4)
-        assert "colorspace=all=bt709" in prefix
+        prefix_p3 = reader._probe_color_prefix_vf(p3_mp4)
+        assert "colorspace=all=bt709:iprimaries=smpte432" in prefix_p3
         frame = reader.get_frame(p3_mp4, 240, 320, 180, 320, 0.1, sequential=False)
         assert frame.shape == (320, 180, 3)
         assert float(frame.mean()) > 40.0
+
+        # Standard SDR (fx Google Flow smpte170m + iec61966-2-1 uden wide-gamut primaries) må IKKE gamma-crushes
+        prefix_sdr = reader._probe_color_prefix_vf(sdr_mp4)
+        assert prefix_sdr == ""
+        sdr_frame = reader.get_frame(sdr_mp4, 240, 320, 180, 320, 0.1, sequential=False)
+        assert abs(float(sdr_frame.mean()) - 128.0) < 4.0
     finally:
         reader.close()
+
+
+def test_crossfade_follow_motion_no_double_zoom_when_entry_gt_one(tmp_path: Path) -> None:
+    """Verificér at crossfade_follow_motion bruger relativ zoom (1.0 -> exit/entry) så entry_zoom_scale > 1.0 ikke dobbelt-zoomer."""
+    import subprocess
+    from cutstudio.inspect import get_ffmpeg_bin
+    from cutstudio.portal_chain import composite_portal_frame, compute_effective_node_depths, compute_node_depths, compute_node_times, resolve_active_nodes
+
+    p_img = _make_textured_photo(tmp_path / "raw" / "still.png", (270, 480), seed=55)
+    live_mp4 = tmp_path / "raw" / "live.mp4"
+    subprocess.run(
+        [
+            get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+            "-loop", "1", "-i", str(p_img), "-t", "1.2", "-r", "24",
+            "-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv420p", str(live_mp4),
+        ],
+        check=True,
+    )
+    idx = ClipsIndex(
+        generated_at="2026-12-28T00:00:00Z",
+        clips=[
+            ClipEntry(clip_id="v0", media_type="video", source_path="raw/live.mp4", duration_sec=1.2, width=270, height=480, display_width=270, display_height=480, orientation="vertical", fps=24.0, avg_fps=24.0),
+            ClipEntry(clip_id="s1", media_type="image", source_path="raw/still.png", duration_sec=10.0, width=270, height=480, display_width=270, display_height=480, orientation="vertical", fps=24.0, avg_fps=24.0),
+        ],
+    )
+    clips_map = idx.by_id()
+    cfg = PortalChainConfig(
+        duration_sec=2.0,
+        post_fx=PortalPostFxConfig(grain_amount=0.0, halation_amount=0.0, vignette_amount=0.0, camera_micro_float=0.0),
+        nodes=[
+            PortalNode(
+                id="n0", clip_id="v0", role="live_photo", target_time_sec=0.0,
+                video_in_sec=0.0, video_out_sec=0.8, video_speed=0.8,
+                entry_zoom_scale=1.0, exit_zoom_scale=1.12, zoom_ease="linear", crossfade_in_sec=0.0,
+            ),
+            PortalNode(
+                id="n1", clip_id="s1", role="photo", target_time_sec=1.0,
+                entry_zoom_scale=1.12, exit_zoom_scale=1.20, zoom_ease="linear",
+                crossfade_in_sec=0.10, crossfade_follow_motion=True,
+            ),
+        ],
+    )
+    nodes = resolve_active_nodes(cfg)
+    times = compute_node_times(nodes, compute_node_depths(nodes), 2.0, cfg.depth_curve)
+    eff_depths = compute_effective_node_depths(nodes, clips_map, 270, 480)
+    cache = SlidingWindowImageCache(max_resident=3, max_long_edge=1080, target_aspect=(270, 480))
+    vr = VideoNodeReader()
+    try:
+        f_before = composite_portal_frame(0.999, 23, nodes, times, eff_depths, cfg, clips_map, tmp_path, cache, 270, 480, proxy_fast=True, video_reader=vr, sequential_video=False)
+        f_at = composite_portal_frame(1.000, 24, nodes, times, eff_depths, cfg, clips_map, tmp_path, cache, 270, 480, proxy_fast=True, video_reader=vr, sequential_video=False)
+        diff = float(np.abs(f_before.astype(np.float32) - f_at.astype(np.float32)).mean())
+        assert diff < 3.5, f"Dobbelt-zoom hop ved crossfade_follow_motion (entry=1.12): diff={diff:.2f}"
+    finally:
+        vr.close()
+        cache.close_all()
+
+
+def test_video_node_reader_slowmo_sequential_not_truncated_by_input_t(tmp_path: Path) -> None:
+    """Verificér at slow-mo sekventiel pipe placerer -t FØR -i, så hele video_out_sec-intervallet når frem uden tidligt freeze."""
+    import subprocess
+    from cutstudio.inspect import get_ffmpeg_bin
+
+    # 1.0s video hvor første 0.5s er mørk (rgb=30) og sidste 0.5s er lys (rgb=210)
+    dark = tmp_path / "dark.mp4"
+    bright = tmp_path / "bright.mp4"
+    joined = tmp_path / "joined.mp4"
+    lst = tmp_path / "list.txt"
+    for out_p, col in [(dark, "0x1E1E1E"), (bright, "0xD2D2D2")]:
+        subprocess.run(
+            [
+                get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", f"color=c={col}:s=160x160:r=24:d=0.5",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_p),
+            ],
+            check=True,
+        )
+    lst.write_text(f"file '{dark}'\nfile '{bright}'\n", encoding="utf-8")
+    subprocess.run(
+        [
+            get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(joined),
+        ],
+        check=True,
+    )
+
+    vr = VideoNodeReader()
+    try:
+        # 1.0s kildemateriale afspillet ved 0.5x = 2.0s udgangslængde; ved t=1.6s (kilde t=0.8s) SKAL den lyse halvdel (luma>180) være nået!
+        # Med -t efter -i ville pipen klippe ved output t=1.08s (kilde t=0.54s) og fryse alt for tidligt.
+        last = None
+        for idx in range(42):  # 0..1.71s ved 24fps
+            last = vr.get_frame(
+                joined, 160, 160, 160, 160,
+                local_t_sec=idx / 24.0,
+                video_in_sec=0.0,
+                video_out_sec=1.0,
+                video_speed=0.5,
+                out_fps=24.0,
+                sequential=True,
+            )
+        assert last is not None and float(last.mean()) > 180.0, f"Slow-mo sekventiel pipe blev afskåret for tidligt (luma={float(last.mean()):.1f})"
+    finally:
+        vr.close()
+
 
 
 
