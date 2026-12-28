@@ -347,6 +347,8 @@ class PortalNode(BaseModel):
     zoom_ease: Literal["linear", "ease_in", "ease_in_cubic", "ease_out", "ease_in_out"] = "linear"
     crossfade_in_sec: float = Field(default=0.0, ge=0.0, le=1.0)
     crossfade_follow_motion: bool = True
+    luma_offset: float = Field(default=0.0, ge=-40.0, le=40.0)
+    contrast_scale: float = Field(default=1.0, ge=0.6, le=1.5)
     note: str | None = None
 
 

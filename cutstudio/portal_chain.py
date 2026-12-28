@@ -1531,9 +1531,11 @@ def _apply_node_motion_pass(
             )
 
     if cfg.post_fx.camera_micro_float > 1e-3 and node.role not in ("video_bridge", "live_photo"):
+        # Symmetrisk ind/ud-envelope sikrer 0.0 px micro-float forskydning mod både ind- og udgående videobro
         env_in = _smoothstep(u_motion / 0.25)
+        env_out = _smoothstep((1.0 - u_motion) / 0.25)
         frame_u8 = _apply_camera_micro_float(
-            frame_u8, t_global, float(cfg.post_fx.camera_micro_float) * env_in, proxy_fast=proxy_fast
+            frame_u8, t_global, float(cfg.post_fx.camera_micro_float) * env_in * env_out, proxy_fast=proxy_fast
         )
     return frame_u8
 
@@ -1618,6 +1620,14 @@ def _render_single_hybrid_node(
                 Image.fromarray(frame_u8, mode="RGB").filter(ImageFilter.GaussianBlur(radius=mtf_sigma)),
                 dtype=np.uint8,
             )
+
+    # Valgfri per-node tone/kontrast-match (fx Live Photo <-> AI-videobro uden global grade-forskydning)
+    c_scale = float(getattr(node, "contrast_scale", 1.0))
+    l_off = float(getattr(node, "luma_offset", 0.0))
+    if abs(c_scale - 1.0) > 1e-4 or abs(l_off) > 1e-4:
+        f32 = frame_u8.astype(np.float32)
+        f32 = (f32 - 127.5) * c_scale + 127.5 + l_off
+        frame_u8 = np.clip(f32, 0.0, 255.0).astype(np.uint8)
 
     return frame_u8, zoom_vel
 

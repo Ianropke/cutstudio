@@ -839,6 +839,50 @@ def test_video_node_reader_slowmo_sequential_not_truncated_by_input_t(tmp_path: 
         vr.close()
 
 
+def test_per_node_tone_matching_and_symmetric_micro_float_exit(tmp_path: Path) -> None:
+    """Verificér per-node luma_offset/contrast_scale samt at camera_micro_float returnerer til 0 px ved u=1.0."""
+    from cutstudio.portal_chain import composite_portal_frame, compute_effective_node_depths, compute_node_depths, compute_node_times, resolve_active_nodes
+
+    p1 = tmp_path / "raw" / "mid.png"
+    p1.parent.mkdir(parents=True, exist_ok=True)
+    # 50% top=90, 50% bund=170 -> mean=130, std=40
+    arr = np.zeros((240, 160, 3), dtype=np.uint8)
+    arr[:120, :, :] = 90
+    arr[120:, :, :] = 170
+    Image.fromarray(arr, mode="RGB").save(p1)
+
+    idx = ClipsIndex(
+        generated_at="2026-12-28T01:00:00Z",
+        clips=[
+            ClipEntry(clip_id="s1", media_type="image", source_path="raw/mid.png", duration_sec=5.0, width=160, height=240, display_width=160, display_height=240, orientation="vertical", fps=24.0, avg_fps=24.0),
+            ClipEntry(clip_id="s2", media_type="image", source_path="raw/mid.png", duration_sec=5.0, width=160, height=240, display_width=160, display_height=240, orientation="vertical", fps=24.0, avg_fps=24.0),
+        ],
+    )
+    clips_map = idx.by_id()
+    cfg = PortalChainConfig(
+        duration_sec=2.0,
+        post_fx=PortalPostFxConfig(grain_amount=0.0, halation_amount=0.0, vignette_amount=0.0, camera_micro_float=0.8),
+        nodes=[
+            PortalNode(id="n0", clip_id="s1", role="photo", target_time_sec=0.0, luma_offset=-10.0, contrast_scale=1.20),
+            PortalNode(id="n1", clip_id="s2", role="photo", target_time_sec=1.0),
+        ],
+    )
+    nodes = resolve_active_nodes(cfg)
+    times = compute_node_times(nodes, compute_node_depths(nodes), 2.0, cfg.depth_curve)
+    eff_depths = compute_effective_node_depths(nodes, clips_map, 160, 240)
+    cache = SlidingWindowImageCache(max_resident=2, max_long_edge=640, target_aspect=(160, 240))
+    try:
+        f_end_n0 = composite_portal_frame(0.9999, 23, nodes, times, eff_depths, cfg, clips_map, tmp_path, cache, 160, 240, proxy_fast=True)
+        # mean ≈ (130 - 127.5)*1.2 + 127.5 - 10 = 120.5; std ≈ 40 * 1.2 = 48.0
+        assert abs(float(f_end_n0.mean()) - 120.5) < 1.5
+        assert abs(float(f_end_n0.std()) - 48.0) < 1.5
+        # Symmetrisk micro-float exit: grænsen ved y=119/120 må ikke være forskudt ved u=1.0
+        assert float(f_end_n0[118].mean()) < 100.0 and float(f_end_n0[122].mean()) > 150.0
+    finally:
+        cache.close_all()
+
+
+
 
 
 
