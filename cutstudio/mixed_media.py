@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 from cutstudio.matting import fallback_saliency_mask
-from cutstudio.media_bin import get_ffmpeg_bin
+from cutstudio.media_bin import get_ffmpeg_bin, h264_encode_args
 
 
 def _load_bold_display_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -21,6 +21,8 @@ def _load_bold_display_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.Ima
         ("/System/Library/Fonts/Supplemental/Futura.ttc", 0),
         ("/System/Library/Fonts/Avenir Next.ttc", 0),
         ("/System/Library/Fonts/Helvetica.ttc", 1),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
+        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
     ]
     for fp, idx in candidates:
         if Path(fp).exists():
@@ -361,7 +363,7 @@ def build_freeze_sketch_clip(
             [
                 get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
                 "-loop", "1", "-framerate", f"{fps:.3f}", "-t", f"{hold_sec:.4f}", "-i", str(sketch_png),
-                "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "8M", "-pix_fmt", "yuv420p", str(out_mp4),
+                *h264_encode_args(bitrate="8M", crf=18, preset="veryfast"), str(out_mp4),
             ],
             check=True,
         )

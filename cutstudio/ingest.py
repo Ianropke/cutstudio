@@ -16,6 +16,7 @@ from PIL import Image, ImageOps
 from cutstudio.media_bin import (
     find_monospace_font,
     get_ffmpeg_bin,
+    h264_encode_args,
     has_filter,
     load_dotenv_if_present,
     probe_media,
@@ -119,7 +120,7 @@ def build_proxy(
         cmd = [
             get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
             "-vf", vf, "-r", fps_str, "-fps_mode", "cfr",
-            "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-b:v", "4M", "-pix_fmt", "yuv420p",
+            *h264_encode_args(bitrate="4M", crf=21, preset="veryfast"),
             "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(dst),
         ]
         return subprocess.run(cmd, capture_output=True, text=True)
