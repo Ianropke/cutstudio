@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 
@@ -267,12 +268,21 @@ def test_render_timeline_portal_chain_dual_aspect_qa_and_sheets(tmp_path: Path) 
     assert pre_png.exists() and pre_png.stat().st_size > 500
     assert strip_png.exists() and strip_png.stat().st_size > 500
 
-    # Gate 3 tætte 3 fps overgangs-strips direkte fra den renderede MP4
+    # Gate 3 tætte 3 fps overgangs-strips + native-fps seam_metrics.json direkte fra den renderede MP4
     g3 = extract_gate3_transition_strips(out_9, tl_9x16, tmp_path / "exports" / "gate3_strips", sample_fps=3.0, window_sec=0.5, tile_w=144)
     assert g3["transition_count"] == 2
     assert Path(g3["combined_png"]).exists() and Path(g3["combined_png"]).stat().st_size > 500
+    seam_json_path = Path(g3["seam_metrics_json"])
+    assert seam_json_path.exists()
+    seam_data = json.loads(seam_json_path.read_text(encoding="utf-8"))
+    assert seam_data["summary"]["transition_count"] == 2
+    assert len(seam_data["transitions"]) == 2
+    for tr in seam_data["transitions"]:
+        assert {"max_abs_dluma", "net_dl", "max_step_mae", "step_bounce_ratio", "luma_gate", "step_bounce_gate", "frames"} <= set(tr.keys())
+        assert len(tr["frames"]) >= 4
     for st in g3["strips"]:
         assert Path(st["strip_png"]).exists()
+        assert "max_abs_dluma" in st and "max_step_mae" in st
 
 
 def _make_textured_photo(path: Path, size: tuple[int, int], seed: int) -> Path:
@@ -962,6 +972,58 @@ def test_extract_sequential_node_end_frame_zero_ss_drift(tmp_path: Path) -> None
     finally:
         vr.close()
         cache.close_all()
+
+
+def test_extract_gate3_seam_metrics_flags_luma_jump(tmp_path: Path) -> None:
+    """Verificér at seam_metrics.json fanger eksponeringshop (luma_gate == FAIL) så film-critic ikke er blind på PNG-strips."""
+    import subprocess
+    from cutstudio.inspect import get_ffmpeg_bin
+
+    dark = tmp_path / "dark.mp4"
+    bright = tmp_path / "bright.mp4"
+    joined = tmp_path / "jump.mp4"
+    lst = tmp_path / "list.txt"
+    for out_p, col in [(dark, "0x323232"), (bright, "0x969696")]:
+        subprocess.run(
+            [
+                get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", f"color=c={col}:s=180x320:r=24:d=0.6",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_p),
+            ],
+            check=True,
+        )
+    lst.write_text(f"file '{dark}'\nfile '{bright}'\n", encoding="utf-8")
+    subprocess.run(
+        [
+            get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(joined),
+        ],
+        check=True,
+    )
+    tl = Timeline(
+        name="seam_jump_test",
+        version="v01",
+        fps=24.0,
+        aspect_ratio="9:16",
+        width=180,
+        height=320,
+        portal_chain=PortalChainConfig(
+            duration_sec=1.2,
+            nodes=[
+                PortalNode(id="n0", clip_id="c0", role="video_bridge", target_time_sec=0.0),
+                PortalNode(id="n1", clip_id="c1", role="photo", target_time_sec=0.6),
+            ],
+        ),
+    )
+    res = extract_gate3_transition_strips(joined, tl, tmp_path / "g3", sample_fps=4.0, window_sec=0.4, tile_w=120)
+    data = json.loads(Path(res["seam_metrics_json"]).read_text(encoding="utf-8"))
+    assert data["summary"]["luma_fail_count"] == 1
+    tr = data["transitions"][0]
+    assert tr["luma_gate"] == "FAIL"
+    assert tr["abs_max_dluma"] > 50.0
+    assert tr["net_dl"] > 50.0
+    assert tr["step_bounce_gate"] == "FAIL"
+    assert tr["max_step_mae"] > 50.0
 
 
 

@@ -2299,6 +2299,127 @@ def render_portal_transition_strip(
     return out_png
 
 
+def _compute_transition_seam_metrics(
+    mp4_path: Path,
+    t_center: float,
+    fps: float,
+    total_dur_sec: float,
+    out_w: int,
+    out_h: int,
+    *,
+    window_half_sec: float = 0.50,
+) -> dict[str, Any]:
+    """Beregn eksakte native-fps 24fps søm-målinger (max |dluma|, net_dl, step-MAE & bounce-ratio) omkring t_center."""
+    fps_v = max(12.0, float(fps))
+    t0 = max(0.0, float(t_center) - float(window_half_sec))
+    t1 = min(max(t0 + 0.25, float(total_dur_sec)), float(t_center) + float(window_half_sec))
+    dur = max(0.25, t1 - t0)
+    w_s = 270
+    h_s = max(64, int(round(w_s * (max(1, out_h) / max(1, out_w)))) // 2 * 2)
+
+    proc = subprocess.Popen(
+        [
+            get_ffmpeg_bin(), "-hide_banner", "-loglevel", "error",
+            "-ss", f"{t0:.4f}", "-t", f"{dur:.4f}", "-i", str(mp4_path),
+            "-vf", f"fps={fps_v:.4f},scale={w_s}:{h_s}:flags=bilinear",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    assert proc.stdout is not None
+    raw_bytes = proc.stdout.read()
+    proc.wait()
+    frame_bytes = w_s * h_s * 3
+    n_fr = len(raw_bytes) // frame_bytes
+    if n_fr < 2:
+        return {
+            "fps": round(fps_v, 3),
+            "frames_decoded": n_fr,
+            "max_abs_dluma": 0.0,
+            "abs_max_dluma": 0.0,
+            "net_dl": 0.0,
+            "max_step_mae": 0.0,
+            "step_baseline_mae": 0.0,
+            "step_bounce_ratio": 0.0,
+            "luma_gate": "WARN",
+            "step_bounce_gate": "WARN",
+            "stutter_flag": False,
+            "frames": [],
+        }
+
+    frames = np.frombuffer(raw_bytes[: n_fr * frame_bytes], dtype=np.uint8).reshape((n_fr, h_s, w_s, 3)).astype(np.float32)
+    luma = frames.mean(axis=(1, 2, 3))
+    dluma = np.zeros(n_fr, dtype=np.float32)
+    dluma[1:] = luma[1:] - luma[:-1]
+    step_mae = np.zeros(n_fr, dtype=np.float32)
+    step_mae[1:] = np.abs(frames[1:] - frames[:-1]).mean(axis=(1, 2, 3))
+
+    c_idx = max(1, min(n_fr - 1, int(round((float(t_center) - t0) * fps_v))))
+    lo = max(1, c_idx - 4)
+    hi = min(n_fr - 1, c_idx + 5)
+
+    dl_slice = dluma[lo : hi + 1]
+    st_slice = step_mae[lo : hi + 1]
+    max_dl_idx = lo + int(np.argmax(np.abs(dl_slice)))
+    max_st_idx = lo + int(np.argmax(st_slice))
+
+    max_dl_signed = float(dluma[max_dl_idx])
+    abs_max_dl = abs(max_dl_signed)
+    net_dl = float(luma[min(n_fr - 1, c_idx + 4)] - luma[max(0, c_idx - 2)])
+    max_step = float(step_mae[max_st_idx])
+
+    # Baseline fra de øvrige frames i vinduet (udelader enkelt-peak så 1-frame bounce ikke skjuler sig selv)
+    other_steps = [float(step_mae[i]) for i in range(1, n_fr) if i != max_st_idx]
+    baseline = float(np.median(other_steps)) if other_steps else float(step_mae[1])
+    bounce_ratio = max_step / max(1.0, baseline)
+
+    stutter_flag = any(
+        (float(step_mae[i]) < 1.5 and (
+            (i > 1 and float(step_mae[i - 1]) > 15.0) or (i + 1 < n_fr and float(step_mae[i + 1]) > 15.0)
+        ))
+        for i in range(lo, hi + 1)
+    )
+
+    if abs_max_dl > 3.0 or abs(net_dl) > 4.0:
+        luma_gate = "FAIL"
+    elif abs_max_dl > 2.0:
+        luma_gate = "WARN"
+    else:
+        luma_gate = "PASS"
+
+    step_bounce_gate = "FAIL" if (bounce_ratio >= 2.5 and max_step >= 10.0) or stutter_flag else "PASS"
+
+    f_lo = max(0, c_idx - 6)
+    f_hi = min(n_fr - 1, c_idx + 7)
+    per_frame = [
+        {
+            "t_sec": round(t0 + i / fps_v, 3),
+            "luma": round(float(luma[i]), 2),
+            "dluma": round(float(dluma[i]), 2),
+            "step_mae": round(float(step_mae[i]), 2),
+        }
+        for i in range(f_lo, f_hi + 1)
+    ]
+
+    return {
+        "fps": round(fps_v, 3),
+        "frames_decoded": n_fr,
+        "max_abs_dluma": round(max_dl_signed, 2),
+        "abs_max_dluma": round(abs_max_dl, 2),
+        "max_dluma_t_sec": round(t0 + max_dl_idx / fps_v, 3),
+        "net_dl": round(net_dl, 2),
+        "max_step_mae": round(max_step, 2),
+        "max_step_t_sec": round(t0 + max_st_idx / fps_v, 3),
+        "step_baseline_mae": round(baseline, 2),
+        "step_bounce_ratio": round(bounce_ratio, 2),
+        "stutter_flag": bool(stutter_flag),
+        "luma_gate": luma_gate,
+        "step_bounce_gate": step_bounce_gate,
+        "frames": per_frame,
+    }
+
+
 def extract_gate3_transition_strips(
     mp4_path: Path,
     timeline: Timeline,
@@ -2309,9 +2430,9 @@ def extract_gate3_transition_strips(
     tile_w: int = 216,
     skip_macro_bridges: bool = False,
 ) -> dict[str, Any]:
-    """Udtræk tætte 3-4 fps overgangs-strips direkte fra den færdige MP4 omkring HVER overgang (Gate 3).
+    """Udtræk tætte 3-4 fps overgangs-strips samt native-fps seam_metrics.json direkte fra MP4 (Gate 3).
 
-    Fanger ping-pong/snap-backs, frosne makro-øjne, pop-ins og crossfade-spøgeri før film-critic godkendelse.
+    Fanger ping-pong/snap-backs, eksponeringshop (max |dluma| / net_dl), zoom-bounces (step-MAE) og spøgeri før film-critic.
     """
     cfg = timeline.portal_chain
     if cfg is None or not cfg.enabled:
@@ -2329,6 +2450,7 @@ def extract_gate3_transition_strips(
     n_cols = max(3, int(round(window_sec * 2.0 * sample_fps)) + 1)
     strips: list[dict[str, Any]] = []
     strip_images: list[tuple[str, Image.Image]] = []
+    seam_transitions: list[dict[str, Any]] = []
 
     for k in range(len(nodes) - 1):
         t_center = times[k + 1]
@@ -2344,16 +2466,42 @@ def extract_gate3_transition_strips(
             "-frames:v", "1", str(strip_png),
         ]
         subprocess.run(cmd, check=True)
+
+        metrics = _compute_transition_seam_metrics(
+            mp4_path,
+            t_center,
+            float(timeline.fps),
+            float(cfg.duration_sec),
+            int(timeline.width),
+            int(timeline.height),
+            window_half_sec=min(0.50, float(window_sec)),
+        )
+        tr_label = f"{nodes[k].id} -> {nodes[k + 1].id}"
+        seam_transitions.append({
+            "index": k + 1,
+            "transition": tr_label,
+            "from_role": nodes[k].role,
+            "to_role": nodes[k + 1].role,
+            "boundary_sec": round(t_center, 3),
+            **metrics,
+        })
+
         strips.append({
-            "transition": f"{nodes[k].id} -> {nodes[k + 1].id}",
+            "transition": tr_label,
             "boundary_sec": round(t_center, 3),
             "window_sec": [round(t_start, 3), round(t_end, 3)],
             "sample_fps": sample_fps,
             "strip_png": str(strip_png),
+            "max_abs_dluma": metrics["max_abs_dluma"],
+            "net_dl": metrics["net_dl"],
+            "max_step_mae": metrics["max_step_mae"],
+            "step_bounce_ratio": metrics["step_bounce_ratio"],
+            "luma_gate": metrics["luma_gate"],
+            "step_bounce_gate": metrics["step_bounce_gate"],
         })
         with Image.open(strip_png) as im:
             strip_images.append((
-                f"T{k + 1:02d} {nodes[k].id} -> {nodes[k + 1].id} (z-grænse @ {t_center:.2f}s, {sample_fps:.0f} fps)",
+                f"T{k + 1:02d} {tr_label} (@ {t_center:.2f}s | dL={metrics['max_abs_dluma']:+.1f}, net={metrics['net_dl']:+.1f}, step={metrics['max_step_mae']:.1f})",
                 im.convert("RGB"),
             ))
 
@@ -2372,12 +2520,38 @@ def extract_gate3_transition_strips(
             y_cur += im.height + 24 + pad
         canvas.save(combined_png)
 
+    seam_summary = {
+        "transition_count": len(seam_transitions),
+        "luma_fail_count": sum(1 for t in seam_transitions if t["luma_gate"] == "FAIL"),
+        "luma_warn_count": sum(1 for t in seam_transitions if t["luma_gate"] == "WARN"),
+        "step_bounce_fail_count": sum(1 for t in seam_transitions if t["step_bounce_gate"] == "FAIL"),
+        "max_abs_dluma_overall": round(max((t["abs_max_dluma"] for t in seam_transitions), default=0.0), 2),
+        "max_step_mae_overall": round(max((t["max_step_mae"] for t in seam_transitions), default=0.0), 2),
+    }
+    seam_metrics_path = out_dir / "seam_metrics.json"
+    seam_metrics_payload = {
+        "mp4_path": str(mp4_path),
+        "fps": float(timeline.fps),
+        "thresholds": {
+            "luma_fail_single_frame": 3.0,
+            "luma_warn_single_frame": 2.0,
+            "luma_fail_net_window": 4.0,
+            "step_bounce_fail_ratio": 2.5,
+            "step_bounce_fail_min_mae": 10.0,
+        },
+        "summary": seam_summary,
+        "transitions": seam_transitions,
+    }
+    seam_metrics_path.write_text(json.dumps(seam_metrics_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
     return {
         "mp4_path": str(mp4_path),
         "sample_fps": sample_fps,
         "window_sec": window_sec,
         "transition_count": len(strips),
         "combined_png": str(combined_png),
+        "seam_metrics_json": str(seam_metrics_path),
+        "seam_metrics_summary": seam_summary,
         "strips": strips,
     }
 
