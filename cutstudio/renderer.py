@@ -1571,6 +1571,29 @@ def render_timeline(
                     )
                 )
 
+        # 2b. Valgfri V2 filmiske 16mm Optical Titles (dybde-okklusion, optical flow-lock, per-glyph korn-erosion)
+        if getattr(timeline, "v2_optical_titles", None):
+            from cutstudio.optical_titles import apply_optical_titles_to_video
+
+            if progress_cb:
+                progress_cb("optical_titles", 0, 1, "Renderer 16mm Optical Titles...")
+            v1_optical = tmp / "v1_optical_titles.mp4"
+            apply_optical_titles_to_video(
+                input_mp4=v1_merged,
+                output_mp4=v1_optical,
+                titles=timeline.v2_optical_titles,
+                project_root=project_root,
+                fps=eff_fps,
+                width=eff_w,
+                height=eff_h,
+                proxy_fast=(eff_profile == "proxy"),
+                copy_audio=False,
+                cache_dir=project_root / ".optical_title_cache",
+                video_crf=14 if eff_profile == "master" else 20,
+                progress_cb=progress_cb,
+            )
+            v1_merged = v1_optical
+
         # 3. Endelig komposit af V1 + V2 titelkort + samlet lydmix
         if progress_cb:
             progress_cb("mux", n_segs, n_segs, "Endelig komposit (V1 + V2 + Audio)...")

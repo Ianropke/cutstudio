@@ -256,6 +256,58 @@ class WebOverlay(BaseModel):
     render_scale: Literal[1, 2] = 2
 
 
+class OpticalTitleSpec(BaseModel):
+    """V2 filmisk 16mm Optical Title (dybde-okklusion, optical flow-lock, per-glyph korn-erosion, cv2.remap, halation)."""
+
+    id: str
+    text: str
+    start_sec: float = Field(ge=0.0)
+    duration_sec: float = Field(gt=0.0)
+    preset: Literal["nfb_optical_print", "emulsion_drift", "emulsion_drift_plus", "sub_luma_watermark", "custom"] = "nfb_optical_print"
+    font_family: str | None = None
+    font_size: int | None = Field(default=None, ge=16, le=240)
+    letter_spacing_em: float | None = Field(default=None, ge=-0.08, le=1.2)
+    tracking_expand_em: float | None = Field(default=None, ge=-0.10, le=0.60)
+    x_ratio: float = Field(default=0.50, ge=0.05, le=0.95)
+    y_ratio: float = Field(default=0.18, ge=0.06, le=0.90)
+    align: Literal["left", "center", "right"] = "center"
+    text_color: str | None = None
+    opacity: float | None = Field(default=None, ge=0.0, le=1.0)
+    blend_mode: Literal["screen", "luma_reactive", "soft_light", "sub_luma", "emulsion_hybrid", "normal"] | None = None
+    contrast_bed_strength: float | None = Field(default=None, ge=0.0, le=0.35)
+    contrast_bed_radius_px: float | None = Field(default=None, ge=8.0, le=120.0)
+    fade_in_sec: float | None = Field(default=None, ge=0.0, le=4.0)
+    fade_out_sec: float | None = Field(default=None, ge=0.0, le=4.0)
+    glyph_stagger_sec: float | None = Field(default=None, ge=0.0, le=2.5)
+    glyph_order: Literal["left_to_right", "center_out", "organic", "right_to_left"] | None = None
+    glyph_drift_px: float | None = Field(default=None, ge=-60.0, le=60.0)
+    erosion_strength: float | None = Field(default=None, ge=0.0, le=1.0)
+    refraction_strength: float | None = Field(default=None, ge=0.0, le=30.0)
+    refraction_hold_ratio: float | None = Field(default=None, ge=0.0, le=1.0)
+    dissolve_blur_px: float | None = Field(default=None, ge=0.0, le=16.0)
+    halation_strength: float | None = Field(default=None, ge=0.0, le=1.8)
+    halation_anisotropy: float | None = Field(default=None, ge=1.0, le=6.0)
+    halation_color: str | None = None
+    halation_light_wrap: float | None = Field(default=None, ge=0.0, le=0.6)
+    optical_mtf_blur_px: float | None = Field(default=None, ge=0.0, le=4.0)
+    ink_bleed: float | None = Field(default=None, ge=0.0, le=1.0)
+    gate_weave_px: float | None = Field(default=None, ge=0.0, le=2.0)
+    chromatic_aberration_px: float | None = Field(default=None, ge=0.0, le=3.0)
+    grain_amount: float | None = Field(default=None, ge=0.0, le=0.25)
+    scene_color_bleed: float | None = Field(default=None, ge=0.0, le=0.7)
+    occlusion_mode: Literal["none", "depth", "foreground_matte", "depth_and_matte"] = "none"
+    depth_threshold: float = Field(default=0.035, ge=0.0, le=1.0)
+    depth_softness: float = Field(default=0.020, ge=0.002, le=0.25)
+    occlusion_feather_px: float = Field(default=1.5, ge=0.0, le=12.0)
+    occlusion_edge_refine: bool = True
+    occlusion_stride: int = Field(default=6, ge=1, le=24)
+    occlusion_invert: bool = False
+    depth_map_path: str | None = None
+    matte_path: str | None = None
+    optical_flow_lock: bool = True
+    parallax_factor: float = Field(default=0.78, ge=-1.5, le=2.0)
+
+
 class VolumeKeyframe(BaseModel):
     time_sec: float = Field(ge=0.0)
     gain_db: float
@@ -460,6 +512,7 @@ class Timeline(BaseModel):
     height: int = Field(default=1080, gt=0)
     v1_segments: list[VideoSegment] = Field(default_factory=list)
     v2_titles: list[TitleCard] = Field(default_factory=list)
+    v2_optical_titles: list[OpticalTitleSpec] = Field(default_factory=list)
     v2_overlays: list[WebOverlay] = Field(default_factory=list)
     a1_voiceover: list[AudioClip] = Field(default_factory=list)
     a2_sfx: list[AudioClip] = Field(default_factory=list)
@@ -529,8 +582,9 @@ class Timeline(BaseModel):
         if self.portal_chain is not None and self.portal_chain.enabled:
             v1_end = max(v1_end, quantize_to_fps(float(self.portal_chain.duration_sec), self.fps))
         title_end = max((t.start_sec + t.duration_sec for t in self.v2_titles), default=0.0)
+        opt_end = max((o.start_sec + o.duration_sec for o in self.v2_optical_titles), default=0.0)
         ov_end = max((o.start_sec + o.duration_sec for o in self.v2_overlays), default=0.0)
-        return max(v1_end, title_end, ov_end)
+        return max(v1_end, title_end, opt_end, ov_end)
 
 
 class ProjectConfig(BaseModel):

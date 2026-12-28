@@ -361,6 +361,43 @@ def validate_timeline_qa(
                 )
             )
 
+    # 2a. V2 filmiske 16mm Optical Titles: manglende statiske masker & 9:16 Safe Zones
+    for ot in getattr(timeline, "v2_optical_titles", []):
+        if ot.depth_map_path:
+            dp = resolve_project_path(project_root, ot.depth_map_path)
+            if not dp.exists():
+                issues.append(
+                    QAIssue(
+                        severity="error",
+                        code="missing_optical_depth_map",
+                        message=f"OpticalTitle '{ot.id}' mangler depth_map_path: {dp}",
+                        target_id=ot.id,
+                        time_sec=ot.start_sec,
+                    )
+                )
+        if ot.matte_path:
+            mp = resolve_project_path(project_root, ot.matte_path)
+            if not mp.exists():
+                issues.append(
+                    QAIssue(
+                        severity="error",
+                        code="missing_optical_matte",
+                        message=f"OpticalTitle '{ot.id}' mangler matte_path: {mp}",
+                        target_id=ot.id,
+                        time_sec=ot.start_sec,
+                    )
+                )
+        if timeline.aspect_ratio == "9:16" and (ot.y_ratio < 0.12 or ot.y_ratio > 0.76):
+            issues.append(
+                QAIssue(
+                    severity="warning",
+                    code="optical_title_safe_zone",
+                    message=f"OpticalTitle '{ot.id}' ved y_ratio={ot.y_ratio:.2f} ligger tæt på 9:16 UI-kanten (anbefalet 0.12..0.76).",
+                    target_id=ot.id,
+                    time_sec=ot.start_sec,
+                )
+            )
+
     # 2b. V2 deterministiske HTML/SVG web overlays: manglende template, JS-fejl, tom alpha & Safe Zones
     ig26_box = SAFE_ZONE_PROFILES["universal_ig_2026"]["universal_box"]
     for ov in timeline.v2_overlays:
