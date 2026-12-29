@@ -75,14 +75,19 @@ def test_cutstudio_compact_vs_full_profile_and_schema_size(tmp_path: Path) -> No
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
     ]
 
-    # 1) Unset STUDIO_MCP_PROFILE -> defaults to compact (7 tools)
+    # 1) Unset STUDIO_MCP_PROFILE -> defaults to production (14 tools, within 12-16)
     r_unset = _rpc(base_msgs, tmp_path, profile=None)
     assert r_unset[0]["result"]["serverInfo"]["version"] == "2.8.0"
     tools_compact = r_unset[1]["result"]["tools"]
     assert {t["name"] for t in tools_compact} == expected_compact
     assert len(tools_compact) == 14
+    assert 12 <= len(tools_compact) <= 16
 
-    # 2) Unrecognized STUDIO_MCP_PROFILE -> falls back to compact (6 tools)
+    # Explicit compact profile also works
+    r_compact = _rpc(base_msgs, tmp_path, profile="compact")
+    assert {t["name"] for t in r_compact[1]["result"]["tools"]} == expected_compact
+
+    # 2) Unrecognized STUDIO_MCP_PROFILE -> falls back to production
     r_bogus = _rpc(base_msgs, tmp_path, profile="bogus")
     assert {t["name"] for t in r_bogus[1]["result"]["tools"]} == expected_compact
 
