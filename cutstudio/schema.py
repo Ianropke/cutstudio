@@ -652,6 +652,7 @@ class RenderResult(BaseModel):
     width: int | None = None
     height: int | None = None
     fps: float | None = None
+    seam_metrics_json: str | None = None
 
 
 def validate_timeline_against_index(timeline: Timeline, index: ClipsIndex) -> list[str]:

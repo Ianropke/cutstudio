@@ -63,6 +63,7 @@ from cutstudio.presets import EDIT_PRESETS, apply_edit_preset, assemble_timeline
 from cutstudio.project_store import ProjectStore, next_split_segment_id, safe_subpath, slugify
 from cutstudio.qa import validate_timeline_qa
 from cutstudio.renderer import render_timeline
+from cutstudio.seam_qa import mcp_audit_timeline_seams
 from cutstudio.schema import (
     AudioClip,
     CropBox,
@@ -1374,6 +1375,21 @@ def tool_timeline_history(args: dict) -> dict:
     return _text_res(env)
 
 
+def tool_audit_timeline_seams(args: dict) -> dict:
+    store = _get_store()
+    return _text_res(mcp_audit_timeline_seams(
+        store,
+        str(args.get("projectId") or ""),
+        args.get("timelineId"),
+        mp4_path=args.get("mp4Path"),
+        out_dir=args.get("outDir"),
+        cut_timestamps_sec=args.get("cutTimestampsSec"),
+        window_half_sec=float(args.get("windowHalfSec") or 0.50),
+        generate_strips=bool(args.get("generateStrips", False)),
+        skip_macro_bridges=bool(args.get("skipMacroBridges", False)),
+    ))
+
+
 def tool_export_delivery(args: dict) -> dict:
     store = _get_store()
     pid = args["projectId"]
@@ -1716,6 +1732,14 @@ COMPACT_TOOLS = [
             "timesSec": {"type": "array", "items": {"type": "number"}},
             "width": {"type": "integer"}, "outPath": {"type": "string"},
         }}, tool_timeline_history),
+    ("audit_timeline_seams", "BT.709 søm-QA for alle V1-klipskift og portal_chain; skriver seam_metrics.json.", {
+        "type": "object", "required": ["projectId"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"},
+            "mp4Path": {"type": "string"}, "outDir": {"type": "string"},
+            "cutTimestampsSec": {"type": "array", "items": {"type": "number"}},
+            "windowHalfSec": {"type": "number"}, "generateStrips": {"type": "boolean"},
+            "skipMacroBridges": {"type": "boolean"},
+        }}, tool_audit_timeline_seams),
 ]
 
 TOOL_MAP = {name: fn for name, _, _, fn in [*FULL_TOOLS, *COMPACT_TOOLS]}

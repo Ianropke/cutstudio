@@ -1832,6 +1832,16 @@ def render_timeline(
         a_prev = prev_info.get("audio_streams")
         a_sil = sil_info.get("audio_streams")
 
+    seam_metrics_path_str: str | None = None
+    if out_mp4.is_file() and (len(timeline.v1_segments) >= 2 or has_portal_chain):
+        try:
+            from cutstudio.seam_qa import audit_timeline_seams
+
+            seam_rep = audit_timeline_seams(out_mp4, timeline, out_dir=out_mp4.parent)
+            seam_metrics_path_str = seam_rep.get("seam_metrics_json")
+        except Exception:
+            seam_metrics_path_str = None
+
     return RenderResult(
         out_mp4=str(out_mp4),
         duration_sec=round(total_dur, 3),
@@ -1846,4 +1856,5 @@ def render_timeline(
         width=eff_w,
         height=eff_h,
         fps=eff_fps,
+        seam_metrics_json=seam_metrics_path_str,
     )
