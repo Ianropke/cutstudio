@@ -26,13 +26,13 @@ from PIL import Image, ImageDraw, ImageFont
 from cutstudio.mcp_envelope import StudioToolError, err_envelope, ok_envelope
 from cutstudio.media_bin import get_ffmpeg_bin
 from cutstudio.schema import ClipEntry, ClipsIndex
-from cutstudio.studio_fabric import StudioLibrary, heavy_compute_guard, slugify_id
+from cutstudio.studio_fabric import StudioLibrary, atomic_write_json as _atomic_write_json, heavy_compute_guard, slugify_id
 
 STORY_MEMORY_SCHEMA_VERSION = "story_memory/1.0"
 STORY_MEMORY_FILENAME = "story_memory.json"
 
 MOOD_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "joyful": ("smile", "laugh", "happy", "joy", "smile", "grin", "cheer", "toast", "dance", "glæde", "smil", "grin", "skål", "dans", "fest"),
+    "joyful": ("smile", "laugh", "happy", "joy", "grin", "cheer", "toast", "dance", "glæde", "smil", "skål", "dans", "fest"),
     "intimate": ("hug", "kiss", "hold", "hand", "quiet", "soft", "love", "vow", "tear", "kram", "kys", "kærlighed", "tale", "løfte", "tåre"),
     "warm": ("sun", "sunset", "golden", "warm", "candle", "coffee", "home", "sol", "gylden", "varm", "lys", "kaffe", "hjem"),
     "energetic": ("run", "jump", "party", "drop", "beat", "fast", "crowd", "løb", "hop", "musik", "fart", "energi", "bravo"),
@@ -40,20 +40,19 @@ MOOD_KEYWORDS: dict[str, tuple[str, ...]] = {
     "dramatic": ("night", "rain", "storm", "shadow", "dark", "intense", "nat", "regn", "skygge", "mørk", "dramatisk"),
 }
 
+_MOOD_PATTERNS: dict[str, re.Pattern[str]] = {
+    mood: re.compile(
+        "|".join(rf"(?<!\w){re.escape(w)}(?!\w)" for w in words),
+        re.IGNORECASE | re.UNICODE,
+    )
+    for mood, words in MOOD_KEYWORDS.items()
+}
+
 _TOKEN_RE = re.compile(r"[a-zæøå0-9]+", re.IGNORECASE)
 
 
 def _utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-
-
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    import json
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
 
 
 def _load_json(path: Path) -> dict[str, Any] | None:
@@ -196,8 +195,8 @@ def _cosine(a: list[float], b: list[float]) -> float:
 def _derive_visual_mood(rgb: np.ndarray | None, audio_peak_count: int, text_blob: str) -> tuple[list[str], dict[str, float]]:
     moods: set[str] = set()
     low_text = text_blob.lower()
-    for mood, words in MOOD_KEYWORDS.items():
-        if any(w in low_text for w in words):
+    for mood, pat in _MOOD_PATTERNS.items():
+        if pat.search(low_text):
             moods.add(mood)
 
     metrics = {"luma_mean": 0.5, "saturation_mean": 0.25, "warmth": 0.0, "energy": min(1.0, audio_peak_count / 5.0)}
@@ -229,7 +228,7 @@ def _derive_visual_mood(rgb: np.ndarray | None, audio_peak_count: int, text_blob
 
 def _maybe_run_whisper(media_path: Path) -> tuple[list[dict[str, Any]], str, bool]:
     """Attempt local Whisper transcription if available; return explicit fallback metadata otherwise."""
-    for pkg in ("stable_whisper", "faster_whisper", "whisper"):
+    for pkg in ("faster_whisper", "whisper"):
         try:
             __import__(pkg)
             if pkg == "faster_whisper":
@@ -597,8 +596,10 @@ def search_story_memory(
         pids = list(rec.get("person_ids") or [])
         person_names = [str(persons.get(pid, {}).get("name") or pid) for pid in pids]
         all_names_low = {n.lower() for n in [*pids, *person_names, *(rec.get("known_names") or [])]}
-        if person_needle and not any(person_needle in n for n in all_names_low):
-            continue
+        if person_needle:
+            p_pat = re.compile(rf"(?<!\w){re.escape(person_needle)}(?!\w)", re.IGNORECASE | re.UNICODE)
+            if person_needle not in all_names_low and not any(p_pat.search(n) for n in all_names_low):
+                continue
 
         moods = [m.lower() for m in (rec.get("moods") or [])]
         if mood_needle and mood_needle not in moods:
