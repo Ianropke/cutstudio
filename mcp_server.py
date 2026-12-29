@@ -47,6 +47,7 @@ from cutstudio.inspect import (
 from cutstudio.mixed_media import build_freeze_sketch_clip, track_video_point
 from cutstudio.motion_anchor import mcp_motion_anchor as run_mcp_motion_anchor
 from cutstudio.character_bridge import mcp_character_studio as run_mcp_character_studio
+from cutstudio.motion_pack import mcp_motion_pack as run_mcp_motion_pack
 from cutstudio.narrative import (
     NarrativePlan,
     compile_narrative_timeline,
@@ -1418,6 +1419,13 @@ def tool_character_studio(args: dict) -> dict:
     return _text_res(env)
 
 
+def tool_motion_pack(args: dict) -> dict:
+    env, preview_im = run_mcp_motion_pack(args, root=ROOT)
+    if preview_im is not None:
+        return _img_res(preview_im, json.dumps(env, ensure_ascii=False, indent=2))
+    return _text_res(env)
+
+
 def tool_optical_title(args: dict) -> dict:
     store = _get_store()
     env, preview_im = mcp_optical_title(
@@ -1768,6 +1776,18 @@ TOOLS = [
             "contactShadow": {"type": "boolean", "default": True},
             "query": {"type": "string"}, "resolvePaths": {"type": "boolean"}, "libraryRoot": {"type": "string"},
         }}, tool_character_studio),
+    ("motion_pack", "MotionPack 2.0 (motion_pack/2.0): multi-layer HTML/SVG/Canvas/GLSL-shader kompositioner bundet deterministisk til audio-envelopes og MotionAnchor m. 3-frame kontaktark.", {
+        "type": "object", "properties": {
+            "action": {"type": "string", "enum": ["presets", "create", "preview", "render", "get", "list", "delete"], "default": "presets"},
+            "packId": {"type": "string"}, "pack": {"type": "object"},
+            "width": {"type": "integer", "default": 540}, "height": {"type": "integer", "default": 960},
+            "fps": {"type": "integer", "enum": list(ALLOWED_FPS), "default": 24},
+            "durationMs": {"type": "number", "default": 2000},
+            "beatMap": {"type": "object"}, "audioEnvelopes": {"type": "object"},
+            "motionAnchor": {"type": ["string", "object"]},
+            "preferChrome": {"type": "boolean", "default": False},
+            "outDir": {"type": "string"}, "query": {"type": "string"}, "libraryRoot": {"type": "string"},
+        }}, tool_motion_pack),
 ]
 
 FULL_TOOLS = TOOLS
@@ -1831,6 +1851,7 @@ COMPACT_TOOLS = [
         }}, tool_audit_timeline_seams),
     next(t for t in FULL_TOOLS if t[0] == "motion_anchor"),
     next(t for t in FULL_TOOLS if t[0] == "character_studio"),
+    next(t for t in FULL_TOOLS if t[0] == "motion_pack"),
     ("optical_title", "Tilføj, ret, slet, list eller preview én frame af V2 Optical Title (16mm) med standard ok/error-envelope.", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"},
