@@ -1949,12 +1949,18 @@ COMPACT_TOOLS = [
         }}, tool_optical_title),
 ]
 
-TOOL_MAP = {name: fn for name, _, _, fn in [*FULL_TOOLS, *COMPACT_TOOLS]}
+PRODUCTION_TOOLS = list(COMPACT_TOOLS)
+
+TOOL_MAP = {name: fn for name, _, _, fn in [*FULL_TOOLS, *COMPACT_TOOLS, *PRODUCTION_TOOLS]}
 
 
 def _active_tools_for_profile() -> list[tuple]:
-    profile = os.environ.get("STUDIO_MCP_PROFILE", "compact").strip().lower()
-    return FULL_TOOLS if profile == "full" else COMPACT_TOOLS
+    profile = os.environ.get("STUDIO_MCP_PROFILE", "production").strip().lower()
+    if profile == "full":
+        return FULL_TOOLS
+    if profile == "compact":
+        return COMPACT_TOOLS
+    return PRODUCTION_TOOLS
 
 
 def _send(msg: dict) -> None:
