@@ -496,10 +496,22 @@ ASPECT_DIMENSIONS: dict[str, tuple[int, int]] = {
     "1:1": (1080, 1080),
 }
 
+UHD_4K_DIMENSIONS: dict[str, tuple[int, int]] = {
+    "16:9": (3840, 2160),
+    "9:16": (2160, 3840),
+    "4:5": (2160, 2700),
+    "1:1": (2160, 2160),
+}
+
 
 def aspect_dimensions(aspect: str) -> tuple[int, int]:
     """Returnér standard (width, height) for et billedformat."""
     return ASPECT_DIMENSIONS.get(aspect, (1920, 1080))
+
+
+def uhd_4k_dimensions(aspect: str) -> tuple[int, int]:
+    """Returnér 4K UHD (width, height) for et billedformat."""
+    return UHD_4K_DIMENSIONS.get(aspect, (3840, 2160))
 
 
 class Timeline(BaseModel):
@@ -652,6 +664,8 @@ class RenderResult(BaseModel):
     width: int | None = None
     height: int | None = None
     fps: float | None = None
+    used_originals: bool | None = None
+    uhd_4k: bool = False
     seam_metrics_json: str | None = None
 
 
