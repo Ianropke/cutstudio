@@ -9,12 +9,14 @@ from typing import Any
 
 import numpy as np
 
+from cutstudio.media_bin import get_ffmpeg_bin
+
 AUDIO_ENVELOPES_SCHEMA_VERSION = "audio_envelopes/1.0"
 
 
 def _decode_mono_pcm(audio_path: Path, sample_rate: int = 22050, max_sec: float = 180.0) -> np.ndarray:
     cmd = [
-        "ffmpeg", "-v", "error", "-i", str(audio_path),
+        get_ffmpeg_bin(), "-v", "error", "-i", str(audio_path),
         "-t", f"{float(max_sec):.2f}",
         "-vn", "-ac", "1", "-ar", str(int(sample_rate)),
         "-f", "f32le", "pipe:1",

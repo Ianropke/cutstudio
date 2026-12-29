@@ -24,6 +24,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from cutstudio.mcp_envelope import StudioToolError, err_envelope, ok_envelope
+from cutstudio.media_bin import get_ffmpeg_bin
 from cutstudio.schema import ClipEntry, ClipsIndex
 from cutstudio.studio_fabric import StudioLibrary, heavy_compute_guard, slugify_id
 
@@ -101,7 +102,7 @@ def _extract_sample_frame_rgb(media_path: Path, time_sec: float = 0.0, size: tup
         tmp_png = Path(tf.name)
     try:
         cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
             "-ss", f"{max(0.0, float(time_sec)):.3f}",
             "-i", str(media_path),
             "-frames:v", "1",

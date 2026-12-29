@@ -1,7 +1,7 @@
 # CutStudio · Arkitektur- & Udviklingskontrakt
 
 ## Formål
-Lokal-first, agent-first videoredigeringsmotor, HTTP Review-UI, macOS `.app`-pakker og MCP-server (`31` tools) bygget til 8 GB Apple Silicon.
+Lokal-first, agent-first videoredigeringsmotor, HTTP Review-UI, macOS `.app`-pakker og MCP-server (`14` production / `48` full tools) bygget til 8 GB Apple Silicon.
 
 ## Hårde Regler & Invarianter
 1. **100 % Skema-bagudkompatibilitet (`cutstudio/schema.py`):** Alle ændringer i `Timeline`, `Segment`, `TitleCard` og `AudioTrack` SKAL fortsat kunne parse og rendere eksisterende `bryllupsvideo`-tidslinjer uden migreringstabs.
