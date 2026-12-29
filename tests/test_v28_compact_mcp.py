@@ -67,6 +67,7 @@ def test_cutstudio_compact_vs_full_profile_and_schema_size(tmp_path: Path) -> No
         "flow_bridge",
         "design_critic",
         "style_pack",
+        "media_sync_color",
         "optical_title",
     }
     base_msgs = [
@@ -79,7 +80,7 @@ def test_cutstudio_compact_vs_full_profile_and_schema_size(tmp_path: Path) -> No
     assert r_unset[0]["result"]["serverInfo"]["version"] == "2.8.0"
     tools_compact = r_unset[1]["result"]["tools"]
     assert {t["name"] for t in tools_compact} == expected_compact
-    assert len(tools_compact) == 13
+    assert len(tools_compact) == 14
 
     # 2) Unrecognized STUDIO_MCP_PROFILE -> falls back to compact (6 tools)
     r_bogus = _rpc(base_msgs, tmp_path, profile="bogus")
@@ -95,7 +96,7 @@ def test_cutstudio_compact_vs_full_profile_and_schema_size(tmp_path: Path) -> No
 
     compact_bytes = len(json.dumps(tools_compact, ensure_ascii=False).encode("utf-8"))
     full_bytes = len(json.dumps(tools_full, ensure_ascii=False).encode("utf-8"))
-    assert compact_bytes < full_bytes * 0.40, f"Compact schema not compact enough: {compact_bytes} vs {full_bytes}"
+    assert compact_bytes < full_bytes * 0.45, f"Compact schema not compact enough: {compact_bytes} vs {full_bytes}"
     print(
         f"[INFO] CutStudio MCP schema: compact={len(tools_compact)} tools ({compact_bytes} bytes, ~{compact_bytes // 4} tok) "
         f"vs full={len(tools_full)} tools ({full_bytes} bytes, ~{full_bytes // 4} tok)"

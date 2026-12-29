@@ -52,6 +52,7 @@ from cutstudio.story_memory import mcp_story_memory as run_mcp_story_memory
 from cutstudio.flow_bridge import mcp_flow_bridge as run_mcp_flow_bridge
 from cutstudio.design_critic import mcp_design_critic as run_mcp_design_critic
 from cutstudio.style_packs import mcp_style_pack as run_mcp_style_pack
+from cutstudio.color_match import mcp_media_sync_color as run_mcp_media_sync_color
 from cutstudio.narrative import (
     NarrativePlan,
     compile_narrative_timeline,
@@ -1463,6 +1464,13 @@ def tool_style_pack(args: dict) -> dict:
     return _text_res(env)
 
 
+def tool_media_sync_color(args: dict) -> dict:
+    env, sheet_im = run_mcp_media_sync_color(args, root=ROOT)
+    if sheet_im is not None:
+        return _img_res(sheet_im, json.dumps(env, ensure_ascii=False, indent=2))
+    return _text_res(env)
+
+
 def tool_optical_title(args: dict) -> dict:
     store = _get_store()
     env, preview_im = mcp_optical_title(
@@ -1855,6 +1863,13 @@ TOOLS = [
             "packId": {"type": "string"}, "packA": {"type": "string"}, "packB": {"type": "string"},
             "title": {"type": "string"}, "subtitle": {"type": "string"}, "outPng": {"type": "string"},
         }}, tool_style_pack),
+    ("media_sync_color", "Flerkamera FFT-lydsynk og CIE LAB farvematch m. før/efter preview.", {
+        "type": "object", "properties": {
+            "action": {"type": "string", "enum": ["sync", "color_match"]},
+            "referencePath": {"type": "string"}, "cameraPaths": {"type": "array", "items": {"type": "string"}},
+            "targetMp4": {"type": "string"}, "referenceMp4": {"type": "string"},
+            "outMp4": {"type": "string"}, "strength": {"type": "number"}, "matchGrain": {"type": "boolean"},
+        }}, tool_media_sync_color),
 ]
 
 FULL_TOOLS = TOOLS
@@ -1923,6 +1938,7 @@ COMPACT_TOOLS = [
     next(t for t in FULL_TOOLS if t[0] == "flow_bridge"),
     next(t for t in FULL_TOOLS if t[0] == "design_critic"),
     next(t for t in FULL_TOOLS if t[0] == "style_pack"),
+    next(t for t in FULL_TOOLS if t[0] == "media_sync_color"),
     ("optical_title", "Tilføj, ret, slet, list eller preview én frame af V2 Optical Title (16mm) med standard ok/error-envelope.", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"},
