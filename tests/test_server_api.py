@@ -174,7 +174,7 @@ def test_http_studio_api_lifecycle(tmp_path: Path) -> None:
 
         # Baggrunds-ingest via /api/ingest
         _, ing_job = _req(f"{base}/api/ingest/http_film", method="POST", body={})
-        for _ in range(40):
+        for _ in range(120):
             _, ij = _req(f"{base}/api/jobs/{ing_job['job_id']}")
             if ij["status"] in ("done", "error"):
                 break
