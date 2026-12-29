@@ -46,6 +46,7 @@ from cutstudio.inspect import (
 )
 from cutstudio.mixed_media import build_freeze_sketch_clip, track_video_point
 from cutstudio.motion_anchor import mcp_motion_anchor as run_mcp_motion_anchor
+from cutstudio.character_bridge import mcp_character_studio as run_mcp_character_studio
 from cutstudio.narrative import (
     NarrativePlan,
     compile_narrative_timeline,
@@ -1410,6 +1411,13 @@ def tool_motion_anchor(args: dict) -> dict:
     return _text_res(env)
 
 
+def tool_character_studio(args: dict) -> dict:
+    env, preview_im = run_mcp_character_studio(args, store=_get_store())
+    if preview_im is not None:
+        return _img_res(preview_im, json.dumps(env, ensure_ascii=False, indent=2))
+    return _text_res(env)
+
+
 def tool_optical_title(args: dict) -> dict:
     store = _get_store()
     env, preview_im = mcp_optical_title(
@@ -1748,6 +1756,18 @@ TOOLS = [
             "name": {"type": "string"}, "description": {"type": "string"},
             "resolvePaths": {"type": "boolean"}, "libraryRoot": {"type": "string"},
         }}, tool_motion_anchor),
+    ("character_studio", "StudioLibrary karakter-bro (character_rig/1.0): list, hent, preview og placér tegnede karakterer på tidslinje-segmenter m. valgfri MotionAnchor okklusion.", {
+        "type": "object", "properties": {
+            "action": {"type": "string", "enum": ["list", "get", "preview", "place_on_timeline"], "default": "list"},
+            "characterId": {"type": "string"}, "projectId": {"type": "string"}, "timelineId": {"type": "string"},
+            "segmentId": {"type": "string"}, "pose": {"type": "string", "default": "idle"},
+            "startSec": {"type": "number", "default": 0.0}, "durationSec": {"type": "number", "default": 2.0},
+            "scale": {"type": "number", "default": 0.45},
+            "xNorm": {"type": "number", "default": 0.5}, "yNorm": {"type": "number", "default": 0.72},
+            "motionAnchorId": {"type": "string"}, "matchLighting": {"type": "boolean", "default": True},
+            "contactShadow": {"type": "boolean", "default": True},
+            "query": {"type": "string"}, "resolvePaths": {"type": "boolean"}, "libraryRoot": {"type": "string"},
+        }}, tool_character_studio),
 ]
 
 FULL_TOOLS = TOOLS
@@ -1810,6 +1830,7 @@ COMPACT_TOOLS = [
             "skipMacroBridges": {"type": "boolean"},
         }}, tool_audit_timeline_seams),
     next(t for t in FULL_TOOLS if t[0] == "motion_anchor"),
+    next(t for t in FULL_TOOLS if t[0] == "character_studio"),
     ("optical_title", "Tilføj, ret, slet, list eller preview én frame af V2 Optical Title (16mm) med standard ok/error-envelope.", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"},
