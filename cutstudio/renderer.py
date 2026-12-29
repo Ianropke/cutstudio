@@ -1933,21 +1933,29 @@ def render_timeline(
                 )
                 if len(mus_labels) == 1:
                     filter_parts.append(
-                        f"{mus_labels[0]}aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f}[mus]"
+                        f"{mus_labels[0]}aformat=sample_rates=48000:channel_layouts=stereo,"
+                        f"aresample=48000:async=1:first_pts=0,asetpts=PTS-STARTPTS,"
+                        f"apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f},asetpts=PTS-STARTPTS[mus]"
                     )
                 else:
                     filter_parts.append(
                         f"{''.join(mus_labels)}amix=inputs={len(mus_labels)}:duration=longest:dropout_transition=0:normalize=0,"
-                        f"aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f}[mus]"
+                        f"aformat=sample_rates=48000:channel_layouts=stereo,"
+                        f"aresample=48000:async=1:first_pts=0,asetpts=PTS-STARTPTS,"
+                        f"apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f},asetpts=PTS-STARTPTS[mus]"
                     )
                 if len(sc_trig_labels) == 1:
                     filter_parts.append(
-                        f"{sc_trig_labels[0]}aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f}[sc_raw]"
+                        f"{sc_trig_labels[0]}aformat=sample_rates=48000:channel_layouts=stereo,"
+                        f"aresample=48000:async=1:first_pts=0,asetpts=PTS-STARTPTS,"
+                        f"apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f},asetpts=PTS-STARTPTS[sc_raw]"
                     )
                 else:
                     filter_parts.append(
                         f"{''.join(sc_trig_labels)}amix=inputs={len(sc_trig_labels)}:duration=longest:dropout_transition=0:normalize=0,"
-                        f"aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f}[sc_raw]"
+                        f"aformat=sample_rates=48000:channel_layouts=stereo,"
+                        f"aresample=48000:async=1:first_pts=0,asetpts=PTS-STARTPTS,"
+                        f"apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f},asetpts=PTS-STARTPTS[sc_raw]"
                     )
                 filter_parts.append("[sc_raw]asplit=2[sc_key][sc_mix]")
                 filter_parts.append(
