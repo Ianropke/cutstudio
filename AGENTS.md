@@ -13,3 +13,7 @@ Lokal-first, agent-first videoredigeringsmotor, HTTP Review-UI, macOS `.app`-pak
    - GitHub PR-gaten kører hurtigt på `ubuntu-latest` via `ci-fast` (`ruff check .`, shell-syntax og `pytest -n auto -m "not macos_only"`, mål `< 90 s`; rene `docs/**`/`*.md`-ændringer kører kun hurtigt lint/syntaks-tjek).
    - Native Apple Silicon-verifikation (`-m macos_only`: `h264_videotoolbox`, Apple Vision Swift-helper) kører ikke-blokerende i `.github/workflows/ci-macos.yml` (`push` på `main`, natlig `schedule` og `workflow_dispatch` med `cancel-in-progress: true`).
    - **Lokal standard før merge:** Kør altid fuld lokal Apple Silicon-verifikation `.venv/bin/pytest -v` (inkl. `macos_only`) i `/Users/ianropke/dev/cutstudio`, og ved UI-ændringer Playwright-inspektion af live-serveren på både Desktop (`1440×900`) og Mobil (`390×844`) med 0 konsolfejl og 0 netværksfejl.
+7. **Headless-Only Policy:**
+   - Alle automatiserede agent-kørsler, MCP tool-kald, CLI-pipelines og testsuites SKAL køre strengt headless: start aldrig GUI-apps (`/Applications/CutStudio.app`, Finder via `open`, QuickTime eller synlige desktop-browsere).
+   - Visuel verifikation bruger headless Playwright (`headless=True`) og inline MCP PNG-inspektionsværktøjer (`inspect_cut_strip`, `compare_cut_transition`, `render_timeline_storyboard`, `diff_timelines`).
+   - `server.py` (HTTP Review-UI) er strengt opt-in / on-demand (brugerstartet eller efemær localhost-server under Playwright QA) og må aldrig auto-startes af MCP-tools eller baggrundsagenter.
