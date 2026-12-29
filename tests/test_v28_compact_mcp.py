@@ -63,6 +63,7 @@ def test_cutstudio_compact_vs_full_profile_and_schema_size(tmp_path: Path) -> No
         "motion_anchor",
         "character_studio",
         "motion_pack",
+        "story_memory",
         "optical_title",
     }
     base_msgs = [
@@ -75,7 +76,7 @@ def test_cutstudio_compact_vs_full_profile_and_schema_size(tmp_path: Path) -> No
     assert r_unset[0]["result"]["serverInfo"]["version"] == "2.8.0"
     tools_compact = r_unset[1]["result"]["tools"]
     assert {t["name"] for t in tools_compact} == expected_compact
-    assert len(tools_compact) == 9
+    assert len(tools_compact) == 10
 
     # 2) Unrecognized STUDIO_MCP_PROFILE -> falls back to compact (6 tools)
     r_bogus = _rpc(base_msgs, tmp_path, profile="bogus")
