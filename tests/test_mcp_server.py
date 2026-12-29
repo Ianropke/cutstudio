@@ -93,7 +93,7 @@ def test_mcp_stdio_handshake_search_edit_inspect_qa_render_and_export(tmp_path: 
     assert resps[1]["result"]["serverInfo"]["name"] == "cutstudio"
     from cutstudio import __version__
     assert resps[1]["result"]["serverInfo"]["version"] == __version__
-    assert len(resps[2]["result"]["tools"]) == 44
+    assert len(resps[2]["result"]["tools"]) == 45
 
     ingest_res = json.loads(resps[3]["result"]["content"][0]["text"])
     assert ingest_res["total_clips"] == 2

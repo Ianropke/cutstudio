@@ -200,6 +200,6 @@ def test_beat_reel_consumes_cel_manifest_v11_cut_fx(tmp_path: Path) -> None:
             os.environ.pop("STUDIO_MCP_PROFILE", None)
         else:
             os.environ["STUDIO_MCP_PROFILE"] = prev_prof
-    assert len(tlist) == 44
+    assert len(tlist) == 45
     by_name = {t["name"]: t for t in tlist}
     assert "direction" in by_name["build_beat_synced_reel"]["inputSchema"]["properties"]
