@@ -161,6 +161,7 @@ def test_mcp_motion_anchor_default_profile(tmp_path: Path, monkeypatch) -> None:
     lib_dir = tmp_path / "lib"
     vp = _make_moving_square_video(tmp_path / "clip_mcp.mp4")
     monkeypatch.delenv("STUDIO_MCP_PROFILE", raising=False)
+    monkeypatch.setenv("STUDIO_LIBRARY_DIR", str(lib_dir))
     listed = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})["result"]["tools"]
     assert "motion_anchor" in {t["name"] for t in listed}
 

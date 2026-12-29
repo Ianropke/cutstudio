@@ -23,6 +23,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from cutstudio.mcp_envelope import StudioToolError, err_envelope, ok_envelope
+from cutstudio.media_bin import get_ffmpeg_bin, get_ffprobe_bin
 
 FLOW_BRIDGE_SCHEMA_VERSION = "flow_bridge/1.0"
 DEFAULT_MAX_JUMP_PX = 0.5
@@ -56,7 +57,7 @@ def _probe_video(path: Path) -> dict[str, Any]:
     try:
         proc = subprocess.run(
             [
-                "ffprobe", "-v", "error",
+                get_ffprobe_bin(), "-v", "error",
                 "-show_entries", "format=duration:stream=codec_type,width,height,r_frame_rate,avg_frame_rate",
                 "-of", "json", str(path),
             ],
@@ -127,7 +128,7 @@ def _frame_stats(rgb: np.ndarray) -> dict[str, Any]:
 def _extract_bt709_frame(video_path: Path, time_sec: float, out_png: Path) -> np.ndarray:
     out_png.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
         "-ss", f"{max(0.0, float(time_sec)):.4f}",
         "-i", str(video_path),
         "-frames:v", "1",
@@ -141,7 +142,7 @@ def _extract_bt709_frame(video_path: Path, time_sec: float, out_png: Path) -> np
     if res.returncode != 0 or not out_png.is_file() or out_png.stat().st_size == 0:
         # Fallback without colorspace filter if input lacks color tags
         cmd_fb = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
             "-ss", f"{max(0.0, float(time_sec)):.4f}",
             "-i", str(video_path),
             "-frames:v", "1",
@@ -161,7 +162,7 @@ def _read_video_frames_rgb(video_path: Path, max_frames: int = 300) -> tuple[lis
     with tempfile.TemporaryDirectory(prefix="flow_bridge_frames_") as td:
         pattern = str(Path(td) / "f_%05d.png")
         cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(video_path),
             "-frames:v", str(int(max_frames)),
             "-pix_fmt", "rgb24",
@@ -188,7 +189,7 @@ def _write_video_from_frames(frames: list[np.ndarray], out_mp4: Path, fps: float
             im = Image.fromarray(fr[:eh, :ew])
             im.save(Path(td) / f"f_{i:05d}.png")
         cmd = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
             "-framerate", f"{float(fps):.4f}",
             "-i", str(Path(td) / "f_%05d.png"),
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "18",

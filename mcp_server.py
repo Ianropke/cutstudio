@@ -45,6 +45,7 @@ from cutstudio.inspect import (
     to_png_bytes,
 )
 from cutstudio.mixed_media import build_freeze_sketch_clip, track_video_point
+from cutstudio.mcp_envelope import StudioToolError, err_envelope
 from cutstudio.motion_anchor import mcp_motion_anchor as run_mcp_motion_anchor
 from cutstudio.character_bridge import mcp_character_studio as run_mcp_character_studio
 from cutstudio.motion_pack import mcp_motion_pack as run_mcp_motion_pack
@@ -1402,6 +1403,91 @@ def tool_audit_timeline_seams(args: dict) -> dict:
     ))
 
 
+_NEW_TOOL_WRITE_KEYS = ("outPath", "outDir", "outMp4", "outPng", "historyDir", "previewPng")
+
+
+def _check_not_in_raw_dir(target: Path, store) -> None:
+    """Reject any write/delete inside a project's read-only raw/ directory."""
+    t_abs = target.resolve()
+    # Check against all registered projects in the store
+    try:
+        for proj in store.list_projects():
+            pid = proj.get("id")
+            if not pid:
+                continue
+            try:
+                p_root = store.resolve_project_root(pid).resolve()
+            except Exception:
+                continue
+            raw_abs = (p_root / "raw").resolve()
+            if t_abs == raw_abs or t_abs.is_relative_to(raw_abs):
+                raise PermissionError(f"Skriveforbud brudt: 'raw/' er strengt read-only ({t_abs}).")
+    except PermissionError:
+        raise
+    except Exception:
+        pass
+    # Also guard unregistered/mounted paths that contain a project raw/ directory.
+    parts = t_abs.parts
+    for i, part in enumerate(parts):
+        if part == "raw" and i > 0:
+            parent_proj = Path(*parts[:i])
+            if (parent_proj / "index" / "clips_index.json").is_file() or (parent_proj / "project.json").is_file() or (parent_proj / "edits").is_dir():
+                raise PermissionError(f"Skriveforbud brudt: 'raw/' er strengt read-only ({t_abs}).")
+
+
+def _validate_new_tool_args(args: dict, *, store, cache_subdir: str) -> tuple[dict, Path]:
+    """Enforce raw/ write protection, read_only_edits, libraryRoot containment, and workspace cache defaults."""
+    safe_args = dict(args or {})
+    pid = str(safe_args.get("projectId") or "").strip() or None
+    if pid:
+        cache_root = store.project_cache_root(pid) / cache_subdir
+    else:
+        cache_root = store.workspace_root / ".thumb_cache" / "_studio" / cache_subdir
+
+    env_lib = os.environ.get("STUDIO_LIBRARY_DIR") or os.environ.get("STUDIO_LIBRARY_ROOT")
+    cfg_lib = Path(env_lib).expanduser().resolve() if (env_lib and env_lib.strip()) else (Path.home() / "StudioLibrary").resolve()
+    allowed_lib_roots = [cfg_lib, Path(ROOT).resolve(), store.workspace_root.resolve()]
+
+    lib_override = safe_args.get("libraryRoot")
+    if lib_override is not None and str(lib_override).strip():
+        cand = Path(str(lib_override)).expanduser().resolve()
+        if not any(cand.is_relative_to(ar) for ar in allowed_lib_roots):
+            raise StudioToolError("PATH_OUTSIDE_ROOT", f"libraryRoot escapes allowed roots: {lib_override}")
+        safe_args["libraryRoot"] = str(cand)
+
+    for k in _NEW_TOOL_WRITE_KEYS:
+        raw_val = safe_args.get(k)
+        if raw_val is None or not str(raw_val).strip():
+            continue
+        p = Path(str(raw_val)).expanduser()
+        target = p.resolve() if p.is_absolute() else (store.workspace_root / p).resolve()
+        if not p.is_absolute() and not target.is_relative_to(store.workspace_root.resolve()):
+            raise StudioToolError("PATH_OUTSIDE_ROOT", f"{k} escapes workspace root: {raw_val}")
+        _check_not_in_raw_dir(target, store)
+        if pid:
+            store.assert_writable(pid, target, is_edit=True)
+        safe_args[k] = str(target)
+
+    return safe_args, cache_root
+
+
+def _run_guarded_tool(tool_fn, args: dict, *, cache_subdir: str, pass_root_as_cache: bool = True, extra_kwargs: dict | None = None) -> dict:
+    store = _get_store()
+    try:
+        safe_args, cache_root = _validate_new_tool_args(args, store=store, cache_subdir=cache_subdir)
+    except StudioToolError as exc:
+        return _text_res(exc.to_envelope())
+    except PermissionError as exc:
+        return _text_res(err_envelope("READ_ONLY_TARGET", str(exc)))
+    kwargs = dict(extra_kwargs or {})
+    if pass_root_as_cache:
+        kwargs["root"] = cache_root.parent
+    env, img = tool_fn(safe_args, **kwargs)
+    if img is not None:
+        return _img_res(img, json.dumps(env, ensure_ascii=False, indent=2))
+    return _text_res(env)
+
+
 def tool_motion_anchor(args: dict) -> dict:
     def _resolve_clip_video(project_id: str, clip_id: str) -> Path:
         store = _get_store()
@@ -1411,24 +1497,28 @@ def tool_motion_anchor(args: dict) -> dict:
             raise KeyError(f"Ukendt clip_id: '{clip_id}'")
         return resolve_project_path(root, clip.source_path if clip.source_path else clip.proxy_path)
 
-    env, preview_im = run_mcp_motion_anchor(args, resolve_video_fn=_resolve_clip_video)
-    if preview_im is not None:
-        return _img_res(preview_im, json.dumps(env, ensure_ascii=False, indent=2))
-    return _text_res(env)
+    return _run_guarded_tool(
+        run_mcp_motion_anchor,
+        args,
+        cache_subdir="motion_anchor",
+        pass_root_as_cache=False,
+        extra_kwargs={"resolve_video_fn": _resolve_clip_video},
+    )
 
 
 def tool_character_studio(args: dict) -> dict:
-    env, preview_im = run_mcp_character_studio(args, store=_get_store())
-    if preview_im is not None:
-        return _img_res(preview_im, json.dumps(env, ensure_ascii=False, indent=2))
-    return _text_res(env)
+    store = _get_store()
+    return _run_guarded_tool(
+        run_mcp_character_studio,
+        args,
+        cache_subdir="character_studio",
+        pass_root_as_cache=False,
+        extra_kwargs={"store": store},
+    )
 
 
 def tool_motion_pack(args: dict) -> dict:
-    env, preview_im = run_mcp_motion_pack(args, root=ROOT)
-    if preview_im is not None:
-        return _img_res(preview_im, json.dumps(env, ensure_ascii=False, indent=2))
-    return _text_res(env)
+    return _run_guarded_tool(run_mcp_motion_pack, args, cache_subdir="motion_pack")
 
 
 def tool_story_memory(args: dict) -> dict:
@@ -1436,39 +1526,35 @@ def tool_story_memory(args: dict) -> dict:
     pid = args["projectId"]
     root = store.resolve_project_root(pid)
     action = str(args.get("action") or "search").strip().lower()
+    try:
+        safe_args, _ = _validate_new_tool_args(args, store=store, cache_subdir="story_memory")
+        if action in ("index", "assign_person", "tag"):
+            store.assert_writable(pid, root / "index" / "story_memory.json", is_edit=True)
+    except StudioToolError as exc:
+        return _text_res(exc.to_envelope())
+    except PermissionError as exc:
+        return _text_res(err_envelope("READ_ONLY_TARGET", str(exc)))
     idx = store.load_index(pid) if action == "index" else None
-    env, sheet_im = run_mcp_story_memory(args, project_root=root, media_index=idx)
+    env, sheet_im = run_mcp_story_memory(safe_args, project_root=root, media_index=idx)
     if sheet_im is not None:
         return _img_res(sheet_im, json.dumps(env, ensure_ascii=False, indent=2))
     return _text_res(env)
 
 
 def tool_flow_bridge(args: dict) -> dict:
-    env, strip_im = run_mcp_flow_bridge(args, root=ROOT)
-    if strip_im is not None:
-        return _img_res(strip_im, json.dumps(env, ensure_ascii=False, indent=2))
-    return _text_res(env)
+    return _run_guarded_tool(run_mcp_flow_bridge, args, cache_subdir="flow_bridge")
 
 
 def tool_design_critic(args: dict) -> dict:
-    env, diff_im = run_mcp_design_critic(args, root=ROOT)
-    if diff_im is not None:
-        return _img_res(diff_im, json.dumps(env, ensure_ascii=False, indent=2))
-    return _text_res(env)
+    return _run_guarded_tool(run_mcp_design_critic, args, cache_subdir="design_critic")
 
 
 def tool_style_pack(args: dict) -> dict:
-    env, sheet_im = run_mcp_style_pack(args, root=ROOT)
-    if sheet_im is not None:
-        return _img_res(sheet_im, json.dumps(env, ensure_ascii=False, indent=2))
-    return _text_res(env)
+    return _run_guarded_tool(run_mcp_style_pack, args, cache_subdir="style_pack")
 
 
 def tool_media_sync_color(args: dict) -> dict:
-    env, sheet_im = run_mcp_media_sync_color(args, root=ROOT)
-    if sheet_im is not None:
-        return _img_res(sheet_im, json.dumps(env, ensure_ascii=False, indent=2))
-    return _text_res(env)
+    return _run_guarded_tool(run_mcp_media_sync_color, args, cache_subdir="color_match")
 
 
 def tool_optical_title(args: dict) -> dict:

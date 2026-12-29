@@ -144,6 +144,7 @@ def test_mcp_character_studio_cutstudio(tmp_path: Path, monkeypatch) -> None:
     ws = tmp_path / "ws"
     ws.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("CUTSTUDIO_WORKSPACE", str(ws))
+    monkeypatch.setenv("STUDIO_LIBRARY_DIR", str(lib_dir))
     old_prof = os.environ.get("STUDIO_MCP_PROFILE")
     try:
         os.environ.pop("STUDIO_MCP_PROFILE", None)

@@ -62,6 +62,33 @@ def parse_lyrics_lrc(lrc_text: str) -> dict[str, Any]:
     }
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    import os
+
+    path = Path(path).resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{id(text)}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _safe_json_for_script(obj: Any) -> str:
+    return (
+        json.dumps(obj, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _validate_hex_color(val: str, default: str) -> str:
+    s = str(val or "").strip()
+    if re.fullmatch(r"#[0-9a-fA-F]{3,8}", s):
+        return s
+    return default
+
+
 def build_lyrics_web_overlay(
     aligned_data: dict[str, Any],
     *,
@@ -71,20 +98,25 @@ def build_lyrics_web_overlay(
     out_html: str | Path | None = None,
 ) -> str:
     """Compile aligned lyrics JSON into a deterministic offline HTML/SVG Web Overlay."""
-    lines_json = json.dumps(aligned_data.get("lines") or [], ensure_ascii=False)
+    import html as _html
+
+    lines_json = _safe_json_for_script(aligned_data.get("lines") or [])
+    safe_style = _html.escape(str(style or "kinetic_karaoke"), quote=True)
+    safe_accent = _validate_hex_color(accent_color, "#E6B84C")
+    safe_text = _validate_hex_color(text_color, "#FFFFFF")
     html = f"""<!DOCTYPE html>
 <html lang="da">
 <head><meta charset="utf-8" />
 <style>
   html, body {{ margin: 0; padding: 0; overflow: hidden; background: transparent; width: 100%; height: 100%; font-family: system-ui, -apple-system, sans-serif; }}
-  #cap {{ position: absolute; left: 6%; right: 6%; bottom: 11%; text-align: center; font-weight: 800; font-size: clamp(24px, 5vw, 56px); line-height: 1.18; color: {text_color}; text-shadow: 0 3px 14px rgba(0,0,0,0.72); }}
+  #cap {{ position: absolute; left: 6%; right: 6%; bottom: 11%; text-align: center; font-weight: 800; font-size: clamp(24px, 5vw, 56px); line-height: 1.18; color: {safe_text}; text-shadow: 0 3px 14px rgba(0,0,0,0.72); }}
   .w {{ display: inline-block; margin: 0 0.14em; }}
-  .active {{ color: {accent_color}; transform: scale(1.08); }}
+  .active {{ color: {safe_accent}; transform: scale(1.08); }}
   .past {{ opacity: 0.92; }}
   .future {{ opacity: 0.45; }}
 </style>
 </head>
-<body data-style="{style}">
+<body data-style="{safe_style}">
 <div id="cap"></div>
 <script>
 const LINES = {lines_json};
@@ -96,21 +128,22 @@ window.__setTime = function(tSec) {{
   if (ln.words && ln.words.length) {{
     el.innerHTML = ln.words.map(w => {{
       const cls = t >= w.start_sec && t <= w.end_sec ? "active" : (t > w.end_sec ? "past" : "future");
-      const esc = String(w.word || "").replace(/&/g,"&amp;").replace(/</g,"&lt;");
+      const esc = String(w.word || "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;").replace(/'/g,"&#39;");
       return `<span class="w ${{cls}}">${{esc}}</span>`;
     }}).join("");
   }} else {{
     el.textContent = String(ln.text || "");
   }}
 }};
+window.__STUDIO_RENDER_FRAME__ = function(ctx) {{
+  window.__setTime(((ctx && ctx.tMs) || 0) / 1000.0);
+}};
 window.__setTime(0);
 </script>
 </body></html>
 """
     if out_html is not None:
-        p = Path(out_html).resolve()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(html, encoding="utf-8")
+        _atomic_write_text(Path(out_html), html)
     return html
 
 
@@ -163,14 +196,18 @@ def import_lyrics_to_timeline(
 
     t_start = max(0.0, min(float(ln.get("start_sec") or 0.0) for ln in lines))
     t_end = max(t_start + 0.5, max(float(ln.get("end_sec") or 1.0) for ln in lines))
-    html_path = (Path(out_dir).resolve() / f"{overlay_id}.html") if out_dir else None
+    if out_dir is None:
+        raise ValueError("out_dir er påkrævet til import_lyrics_to_timeline for at skrive en renderbar HTML-skabelon.")
+    target_dir = Path(out_dir).resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    html_path = target_dir / f"{overlay_id}.html"
     html = build_lyrics_web_overlay(data, style=style, out_html=html_path)
 
     ov = WebOverlay(
         id=overlay_id,
         start_sec=round(t_start, 3),
         duration_sec=round(t_end - t_start, 3),
-        template=str(html_path) if html_path else "lyrics_karaoke_inline",
+        template=str(html_path),
         props={"style": style, "line_count": len(lines), "lines": lines},
         role="lyrics",
         render_scale=1,
