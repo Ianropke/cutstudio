@@ -39,7 +39,41 @@ if [ "$DRY" = 0 ] && [ -n "$(git -C "$DEV" status --porcelain)" ]; then
   echo "FEJL: dev-repo har uncommittede ændringer. Commit først."; exit 1
 fi
 
-step "[3/6] Dev-tests"
+step "[3/6] Dev-tests & live-afhængighedstjek"
+if [ -x "$LIVE_PY" ]; then
+  "$LIVE_PY" -c "
+import importlib.metadata, re, sys, tomllib
+from pathlib import Path
+
+def _ver_tuple(v: str) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r'\d+', v)[:3]]
+    return tuple(nums + [0] * (3 - len(nums)))
+
+data = tomllib.loads(Path('$DEV/pyproject.toml').read_text(encoding='utf-8'))
+deps = data.get('project', {}).get('dependencies', [])
+problems = []
+for raw in deps:
+    m = re.match(r'^\s*([A-Za-z0-9_.-]+)(?:\s*>=\s*([0-9][0-9A-Za-z._-]*))?', raw)
+    if not m:
+        continue
+    pkg, min_ver = m.group(1), m.group(2)
+    try:
+        installed = importlib.metadata.version(pkg)
+    except importlib.metadata.PackageNotFoundError:
+        problems.append(f'MISSING: {raw}')
+        continue
+    if min_ver and _ver_tuple(installed) < _ver_tuple(min_ver):
+        problems.append(f'OUTDATED: {pkg}=={installed} (< {min_ver})')
+if problems:
+    print('FEJL: LIVE_PY mangler afhængigheder fra pyproject.toml:', file=sys.stderr)
+    for p in problems:
+        print('  -', p, file=sys.stderr)
+    sys.exit(1)
+print('    LIVE_DEPS_OK', len(deps))
+" || exit 1
+else
+  echo "    (LIVE_PY ikke fundet endnu: $LIVE_PY — springer afhængighedstjek over)"
+fi
 (cd "$DEV" && "$DEV/.venv/bin/pytest" -q)
 
 TS="$(date +%Y%m%d_%H%M%S)"
@@ -66,6 +100,7 @@ rsync "${RSYNC_FLAGS[@]}" "$DEV/tests/" "$LIVE/tests/"
 rsync "${RSYNC_FLAGS[@]}" --exclude 'pkg' "$DEV/packaging/" "$LIVE/packaging/"
 rsync "${RSYNC_FLAGS[@]}" "$DEV/scripts/" "$LIVE/scripts/"
 rsync "${RSYNC_FLAGS[@]}" "$DEV/static/" "$LIVE/static/"
+rsync "${RSYNC_FLAGS[@]}" "$DEV/swift/" "$LIVE/swift/"
 if [ "$DRY" = 0 ]; then
   cp -f "$DEV/server.py" "$DEV/mcp_server.py" "$DEV/pyproject.toml" "$LIVE/"
   chmod +x "$LIVE/server.py" "$LIVE/mcp_server.py"
@@ -83,7 +118,7 @@ rollback() {
   local tmp_rb
   tmp_rb="$(mktemp -d)"
   tar -xzf "$RB" -C "$tmp_rb"
-  for sub in cutstudio tests scripts static; do
+  for sub in cutstudio tests scripts static swift; do
     if [ -d "$tmp_rb/$sub" ]; then
       rsync -a --delete --exclude '__pycache__' --exclude '*.pyc' "$tmp_rb/$sub/" "$LIVE/$sub/"
     fi
@@ -97,7 +132,7 @@ rollback() {
   rm -rf "$tmp_rb"
   echo "ROLLED_BACK"; exit 1
 }
-(cd "$LIVE" && PYTHONPATH="$LIVE" "$DEV_PY" -m pytest -q "$LIVE/tests") || rollback
+(cd "$LIVE" && PYTHONPATH="$LIVE" "$LIVE_PY" -m pytest -q "$LIVE/tests") || rollback
 EXPECT="$(cat "$LIVE/.appversion")"
 printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' \
   | "$LIVE_PY" "$LIVE/mcp_server.py" \

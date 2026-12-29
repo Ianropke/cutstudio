@@ -41,7 +41,48 @@ from cutstudio.inspect import get_ffmpeg_bin, resolve_project_path
 from cutstudio.matting import segment_subject_mask
 from cutstudio.media_bin import get_ffprobe_bin
 from cutstudio.schema import OpticalTitleSpec
-from cutstudio.studio_fabric import heavy_compute_guard
+from cutstudio.studio_fabric import evict_lru_dir_cache, heavy_compute_guard
+
+DEFAULT_OPTICAL_CACHE_MAX_BYTES = 1024 * 1024 * 1024
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _mask_meta_path(cache_png: Path) -> Path:
+    return cache_png.with_suffix(".meta.json")
+
+
+def _write_mask_meta(cache_png: Path, backend: str) -> None:
+    meta_p = _mask_meta_path(cache_png)
+    tmp_p = meta_p.with_name(f".{meta_p.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    try:
+        tmp_p.write_text(json.dumps({"backend": str(backend)}), encoding="utf-8")
+        os.replace(tmp_p, meta_p)
+    finally:
+        if tmp_p.exists():
+            try:
+                tmp_p.unlink()
+            except OSError:
+                pass
+
+
+def _read_cached_backend(cache_png: Path, fallback_label: str) -> str:
+    meta_p = _mask_meta_path(cache_png)
+    if meta_p.exists():
+        try:
+            data = json.loads(meta_p.read_text(encoding="utf-8"))
+            bk = str(data.get("backend") or "").strip()
+            if bk:
+                return bk if bk.endswith("_cached") else f"{bk}_cached"
+        except Exception:
+            pass
+    return fallback_label if fallback_label.endswith("_cached") else f"{fallback_label}_cached"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -566,7 +607,7 @@ def estimate_frame_depth_01(
             dl = im.convert("L")
             if dl.size != (w, h):
                 dl = dl.resize((w, h), Image.Resampling.BILINEAR)
-            return (np.asarray(dl, dtype=np.float32) / 255.0).clip(0.0, 1.0), "coreml_depth_cached"
+            return (np.asarray(dl, dtype=np.float32) / 255.0).clip(0.0, 1.0), _read_cached_backend(cache_png, "unknown_depth")
 
     bin_p, model_p = find_celstudio_depth_tools()
     if bin_p is not None and model_p is not None:
@@ -584,6 +625,8 @@ def estimate_frame_depth_01(
                         timeout=60,
                     )
                 if proc.returncode == 0 and out_p.exists():
+                    if cache_png is not None:
+                        _write_mask_meta(cache_png, "coreml_depth_anything_v2")
                     with Image.open(out_p) as im:
                         dl = im.convert("L")
                         if dl.size != (w, h):
@@ -596,6 +639,7 @@ def estimate_frame_depth_01(
     if cache_png is not None:
         cache_png.parent.mkdir(parents=True, exist_ok=True)
         Image.fromarray(np.clip(fb * 255.0, 0, 255).astype(np.uint8), mode="L").save(cache_png)
+        _write_mask_meta(cache_png, "monocular_gradient_fallback")
     return fb, "monocular_gradient_fallback"
 
 
@@ -612,12 +656,14 @@ def estimate_frame_matte_01(
             ml = im.convert("L")
             if ml.size != (w, h):
                 ml = ml.resize((w, h), Image.Resampling.BILINEAR)
-            return (np.asarray(ml, dtype=np.float32) / 255.0).clip(0.0, 1.0), "vision_matte_cached"
+            return (np.asarray(ml, dtype=np.float32) / 255.0).clip(0.0, 1.0), _read_cached_backend(cache_png, "unknown_matte")
 
     with tempfile.TemporaryDirectory(prefix="cutstudio_optmatte_") as td:
         in_p = Path(td) / "frame.png"
         Image.fromarray(frame_rgb, mode="RGB").save(in_p)
         mask_im, backend = segment_subject_mask(in_p, out_mask_path=cache_png, all_instances=all_instances)
+        if cache_png is not None:
+            _write_mask_meta(cache_png, backend)
         if mask_im.size != (w, h):
             mask_im = mask_im.resize((w, h), Image.Resampling.BILINEAR)
         return (np.asarray(mask_im.convert("L"), dtype=np.float32) / 255.0).clip(0.0, 1.0), backend
@@ -1356,9 +1402,9 @@ def _probe_video_meta(mp4_path: Path) -> dict[str, Any]:
 
 
 def _scene_cache_key(mp4_path: Path, clip_start_sec: float, clip_dur_sec: float, w: int, h: int, fps: float) -> str:
-    st = mp4_path.stat()
-    raw = f"{mp4_path.resolve()}|{st.st_size}|{int(st.st_mtime)}|{clip_start_sec:.3f}|{clip_dur_sec:.3f}|{w}x{h}@{fps:.3f}"
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+    content_sha = _sha256_file(mp4_path)
+    raw = f"{content_sha}|{clip_start_sec:.3f}|{clip_dur_sec:.3f}|{w}x{h}@{fps:.3f}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
 def _load_static_mask_01(path: Path, w: int, h: int) -> np.ndarray:
@@ -1383,6 +1429,7 @@ def apply_optical_titles_to_video(
     proxy_fast: bool = False,
     copy_audio: bool = True,
     cache_dir: Path | None = None,
+    max_cache_bytes: int | None = None,
     video_crf: int = 15,
     progress_cb: Callable[[str, int, int, str], None] | None = None,
 ) -> dict[str, Any]:
@@ -1417,10 +1464,21 @@ def apply_optical_titles_to_video(
 
     # Opsæt content-addressed scene-cache (optical flow + CoreML depth + Vision matte keyframes)
     sc_dir: Path | None = None
+    eff_max_cache_bytes = DEFAULT_OPTICAL_CACHE_MAX_BYTES
+    if max_cache_bytes is not None:
+        eff_max_cache_bytes = max(1, int(max_cache_bytes))
+    else:
+        env_mb = os.environ.get("CUTSTUDIO_OPTICAL_CACHE_MAX_MB")
+        if env_mb and env_mb.isdigit():
+            eff_max_cache_bytes = max(1, int(env_mb)) * 1024 * 1024
     if cache_dir is not None:
         ckey = _scene_cache_key(input_mp4, clip_start_sec, eff_dur, eff_w, eff_h, eff_fps)
         sc_dir = Path(cache_dir) / ckey
         sc_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.utime(sc_dir, None)
+        except OSError:
+            pass
 
     # Pass 1 (kun når flow eller multi-frame okklusion kræves): dekod letvægts 1/4-skala gråtone KUN for aktive titelvinduer
     sw = max(64, (eff_w // 4) // 2 * 2)
@@ -1547,11 +1605,13 @@ def apply_optical_titles_to_video(
             m_ok = (kf not in matte_kf_set) or (sc_dir is not None and (sc_dir / f"matte_{kf:05d}.png").exists())
             if d_ok and m_ok:
                 if kf in depth_kf_set and sc_dir is not None:
-                    depth_keyframes[kf] = _load_static_mask_01(sc_dir / f"depth_{kf:05d}.png", eff_w, eff_h)
-                    depth_backends.add("coreml_depth_cached")
+                    d_p = sc_dir / f"depth_{kf:05d}.png"
+                    depth_keyframes[kf] = _load_static_mask_01(d_p, eff_w, eff_h)
+                    depth_backends.add(_read_cached_backend(d_p, "unknown_depth"))
                 if kf in matte_kf_set and sc_dir is not None:
-                    matte_keyframes[kf] = _load_static_mask_01(sc_dir / f"matte_{kf:05d}.png", eff_w, eff_h)
-                    matte_backends.add("vision_matte_cached")
+                    m_p = sc_dir / f"matte_{kf:05d}.png"
+                    matte_keyframes[kf] = _load_static_mask_01(m_p, eff_w, eff_h)
+                    matte_backends.add(_read_cached_backend(m_p, "unknown_matte"))
             else:
                 missing_kfs.append(kf)
 
@@ -1774,6 +1834,9 @@ def apply_optical_titles_to_video(
                 tmp_final_mp4.unlink()
             except OSError:
                 pass
+
+    if cache_dir is not None:
+        evict_lru_dir_cache(Path(cache_dir), eff_max_cache_bytes)
 
     all_rel = [pt for d in title_rel_flow for pt in d.values()]
     max_flow_dx = max((abs(x[0]) for x in all_rel), default=0.0)

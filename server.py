@@ -214,7 +214,8 @@ def collect_project_state(store: ProjectStore, project_id: str) -> dict:
         )
     )
 
-    cache_stats = SegmentCache(root / ".segment_cache").stats() if (root / ".segment_cache").exists() else {"entries": 0, "size_mb": 0.0}
+    seg_cache_dir = store.project_cache_dir(project_id, "segments")
+    cache_stats = SegmentCache(seg_cache_dir).stats() if seg_cache_dir.exists() else {"entries": 0, "size_mb": 0.0}
     return {
         "project": cfg.model_dump(),
         "root": str(root),
@@ -835,7 +836,7 @@ def make_handler(store: ProjectStore):
                     tl = store.load_timeline(pid, tid)
                     idx = store.load_index(pid)
                     sib = store.load_timeline(pid, body["sibling_id"]) if body.get("sibling_id") else None
-                    rep = validate_timeline_qa(tl, idx, root, timeline_id=tid, sibling_timeline=sib)
+                    rep = validate_timeline_qa(tl, idx, root, timeline_id=tid, sibling_timeline=sib, cache_root=store.project_cache_root(pid))
                     self.send_json(rep.model_dump())
                     return
 
@@ -857,8 +858,8 @@ def make_handler(store: ProjectStore):
                     otio_p = safe_subpath(root, "exports", f"{slugify(tid)}.otio")
                     srt_p = safe_subpath(root, "exports", f"{slugify(tid)}.srt")
                     store.assert_writable(pid, xml_p, is_edit=False)
-                    export_fcpxml(tl, idx, root, xml_p)
-                    export_otio(tl, idx, root, otio_p)
+                    export_fcpxml(tl, idx, root, xml_p, cache_root=store.project_cache_root(pid))
+                    export_otio(tl, idx, root, otio_p, cache_root=store.project_cache_root(pid))
                     export_srt(tl, idx, srt_p)
                     self.send_json({
                         "ok": True,
@@ -889,7 +890,7 @@ def make_handler(store: ProjectStore):
                             with JOBS_LOCK:
                                 JOBS[jid].update({"stage": stage, "done": done, "total": total, "message": msg})
                         try:
-                            res = render_timeline(tl, idx, root, out_p, use_cache=True, workers=2, target_lufs=target_lufs, progress_cb=on_prog)
+                            res = render_timeline(tl, idx, root, out_p, use_cache=True, workers=2, target_lufs=target_lufs, progress_cb=on_prog, cache_root=store.project_cache_root(pid))
                             with JOBS_LOCK:
                                 JOBS[jid].update({"status": "done", "message": f"Færdig på {res.elapsed_sec:.1f}s ({res.cache_hits}/{res.segments_total} cache hits)", "result": res.model_dump()})
                         except Exception as exc:

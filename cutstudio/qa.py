@@ -7,6 +7,7 @@ from typing import Any
 
 from cutstudio.beats import detect_leading_silence
 from cutstudio.inspect import resolve_project_path
+from cutstudio.project_store import resolve_render_cache_root
 from cutstudio.schema import (
     ClipsIndex,
     QAIssue,
@@ -100,6 +101,7 @@ def validate_timeline_qa(
     sibling_timeline: Timeline | None = None,
     check_music_silence: bool = True,
     safe_zone_profile: str = "instagram_9x16",
+    cache_root: Path | None = None,
 ) -> QAReport:
     """Kør fuld redaktionel & teknisk QA på tidslinjen (mangler, jump-cuts, Safe Zones, stilhed, lyd)."""
     issues: list[QAIssue] = []
@@ -416,7 +418,7 @@ def validate_timeline_qa(
             fps=int(round(timeline.fps)),
             duration_ms=ov.duration_sec * 1000.0,
             props=ov.props,
-            cache_dir=project_root / ".overlay_cache",
+            cache_dir=resolve_render_cache_root(project_root, cache_root) / "overlays",
             aspect=timeline.aspect_ratio,
             role=ov.role,
             safe_box=eff_safe_box,

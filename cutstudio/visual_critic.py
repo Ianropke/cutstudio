@@ -190,7 +190,7 @@ def critique_timeline(
         mp4 = safe_subpath(root, "exports", f"{tid}.mp4")
         if not mp4.exists():
             store.assert_writable(pid, mp4, is_edit=False)
-            render_timeline(store.load_timeline(pid, tid), store.load_index(pid), root, mp4, use_cache=True)
+            render_timeline(store.load_timeline(pid, tid), store.load_index(pid), root, mp4, use_cache=True, cache_root=store.project_cache_root(pid))
     if not mp4.exists():
         return {"ok": False, "verdict": "insufficient_data", "source": None, "confidence": None,
                 "needs_human_review": True, "issues": [], "error": f"Video findes ikke: {mp4}"}
