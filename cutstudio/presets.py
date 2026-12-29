@@ -187,8 +187,14 @@ def clone_aspect_variant(
     target_aspect: Literal["16:9", "9:16", "4:5"],
     new_name: str | None = None,
     new_version: str | None = None,
+    *,
+    auto_reframe: bool = False,
+    media_index: object | None = None,
+    project_root: object | None = None,
 ) -> Timeline:
-    """Konvertér mellem 16:9, 9:16 og 4:5 med automatisk tilpasning af diptykon/triptykon & dimensioner."""
+    """Konvertér mellem 16:9, 9:16 og 4:5 med automatisk tilpasning af diptykon/triptykon & valgfri smart auto-reframe."""
+    from pathlib import Path
+
     data = timeline.model_dump()
     data["aspect_ratio"] = target_aspect
     data["width"], data["height"] = aspect_dimensions(target_aspect)
@@ -208,9 +214,26 @@ def clone_aspect_variant(
     if new_version:
         data["version"] = new_version
 
+    clips_map = media_index.by_id() if (auto_reframe and media_index is not None and hasattr(media_index, "by_id")) else {}
     for seg in data["v1_segments"]:
         if target_aspect in ("9:16", "4:5") and seg.get("layout_mode") in ("diptych", "triptych"):
             seg["layout_mode"] = "postcard" if target_aspect == "9:16" else "fill"
             seg["companion_panels"] = []
+        if auto_reframe and target_aspect in ("9:16", "4:5") and not seg.get("crop"):
+            clip = clips_map.get(seg.get("clip_id"))
+            if clip is not None:
+                raw_p = getattr(clip, "proxy_path", None) or getattr(clip, "source_path", None)
+                if raw_p:
+                    mp = Path(raw_p)
+                    if project_root is not None and not mp.is_absolute():
+                        mp = Path(project_root) / mp
+                    if mp.is_file():
+                        try:
+                            from cutstudio.reframe import compute_face_tracked_reframe
+
+                            rf, _ = compute_face_tracked_reframe(mp, target_aspect)
+                            seg["crop"] = rf["crop_box"]
+                        except Exception:
+                            pass
 
     return Timeline.model_validate(data)
