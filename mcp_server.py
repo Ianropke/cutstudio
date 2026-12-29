@@ -49,6 +49,7 @@ from cutstudio.motion_anchor import mcp_motion_anchor as run_mcp_motion_anchor
 from cutstudio.character_bridge import mcp_character_studio as run_mcp_character_studio
 from cutstudio.motion_pack import mcp_motion_pack as run_mcp_motion_pack
 from cutstudio.story_memory import mcp_story_memory as run_mcp_story_memory
+from cutstudio.flow_bridge import mcp_flow_bridge as run_mcp_flow_bridge
 from cutstudio.narrative import (
     NarrativePlan,
     compile_narrative_timeline,
@@ -1439,6 +1440,13 @@ def tool_story_memory(args: dict) -> dict:
     return _text_res(env)
 
 
+def tool_flow_bridge(args: dict) -> dict:
+    env, strip_im = run_mcp_flow_bridge(args, root=ROOT)
+    if strip_im is not None:
+        return _img_res(strip_im, json.dumps(env, ensure_ascii=False, indent=2))
+    return _text_res(env)
+
+
 def tool_optical_title(args: dict) -> dict:
     store = _get_store()
     env, preview_im = mcp_optical_title(
@@ -1801,20 +1809,24 @@ TOOLS = [
             "preferChrome": {"type": "boolean", "default": False},
             "outDir": {"type": "string"}, "query": {"type": "string"}, "libraryRoot": {"type": "string"},
         }}, tool_motion_pack),
-    ("story_memory", "Semantisk Story-Søgemaskine & Person-Hukommelse (story_memory/1.0): indeksér klip (transskript + ansigts-/person-klynger + stemning), navngiv personer, søg og byg historie-skitse m. kontaktark.", {
+    ("story_memory", "StoryMemory (story_memory/1.0): indeksér klip, person-klynger, søg og byg historie-skitse m. kontaktark.", {
         "type": "object", "required": ["projectId"], "properties": {
             "projectId": {"type": "string"},
-            "action": {"type": "string", "enum": ["index", "search", "list_persons", "name_person", "assemble_outline"], "default": "search"},
+            "action": {"type": "string", "enum": ["index", "search", "list_persons", "name_person", "assemble_outline"]},
             "query": {"type": "string"}, "prompt": {"type": "string"},
-            "person": {"type": "string"}, "persons": {"type": "array", "items": {"type": "string"}},
-            "personId": {"type": "string"}, "name": {"type": "string"}, "role": {"type": "string"},
-            "mood": {"type": "string"}, "moods": {"type": "array", "items": {"type": "string"}},
-            "quote": {"type": "string"}, "limit": {"type": "integer"},
-            "targetDurationSec": {"type": "number"},
-            "runWhisper": {"type": "boolean", "default": False},
-            "runVision": {"type": "boolean", "default": True},
-            "syncStudioLibrary": {"type": "boolean", "default": False},
+            "person": {"type": "string"}, "personId": {"type": "string"}, "name": {"type": "string"},
+            "mood": {"type": "string"}, "quote": {"type": "string"}, "limit": {"type": "integer"},
+            "targetDurationSec": {"type": "number"}, "runWhisper": {"type": "boolean"},
         }}, tool_story_memory),
+    ("flow_bridge", "Flow-bro orkestrator (flow_bridge/1.0): BT.709 ankre, sømkalibrering og <0.5px seam_metrics.json.", {
+        "type": "object", "properties": {
+            "action": {"type": "string", "enum": ["prepare", "calibrate", "verify", "run_all"]},
+            "incomingVideo": {"type": "string"}, "outgoingVideo": {"type": "string"},
+            "bridgeMp4": {"type": "string"}, "exitAnchorPng": {"type": "string"},
+            "entryAnchorPng": {"type": "string"}, "targetFps": {"type": "number"},
+            "matchGrain": {"type": "boolean"}, "maxJumpPx": {"type": "number"},
+            "outDir": {"type": "string"}, "outMp4": {"type": "string"},
+        }}, tool_flow_bridge),
 ]
 
 FULL_TOOLS = TOOLS
@@ -1880,6 +1892,7 @@ COMPACT_TOOLS = [
     next(t for t in FULL_TOOLS if t[0] == "character_studio"),
     next(t for t in FULL_TOOLS if t[0] == "motion_pack"),
     next(t for t in FULL_TOOLS if t[0] == "story_memory"),
+    next(t for t in FULL_TOOLS if t[0] == "flow_bridge"),
     ("optical_title", "Tilføj, ret, slet, list eller preview én frame af V2 Optical Title (16mm) med standard ok/error-envelope.", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"},

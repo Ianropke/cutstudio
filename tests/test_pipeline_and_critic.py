@@ -266,5 +266,5 @@ def test_mcp_pipeline_and_critic_actions(tmp_path: Path, monkeypatch) -> None:
             os.environ.pop("STUDIO_MCP_PROFILE", None)
         else:
             os.environ["STUDIO_MCP_PROFILE"] = prev_prof
-    assert len(tools) == 44
+    assert len(tools) == 45
     assert "minScore" in tools["narrative_qa"]["inputSchema"]["properties"]

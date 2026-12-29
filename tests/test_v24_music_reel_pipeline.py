@@ -246,7 +246,7 @@ def test_e2e_beat_synced_reel_dual_export_and_mcp(tmp_path: Path, monkeypatch: p
         else:
             os.environ["STUDIO_MCP_PROFILE"] = prev_prof
     tools = {t["name"]: t for t in tools_resp["result"]["tools"]}
-    assert len(tools) == 44
+    assert len(tools) == 45
     assert "build_beat_synced_reel" in tools
     assert "resolve_song_guide" in tools
 
