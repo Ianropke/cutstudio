@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import uuid
 from typing import Any, Callable
 
 import numpy as np
@@ -1632,138 +1633,147 @@ def apply_optical_titles_to_video(
 
     # Pass 3: Hoved-streaming (læs 1 RGB24-frame -> kompositér aktive optiske titler -> pipe ud til BT.709 H.264)
     output_mp4.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="cutstudio_optrender_") as td:
-        tmp_video = Path(td) / "optical_video_only.mp4" if (copy_audio and meta["has_audio"]) else output_mp4
+    tmp_final_mp4 = output_mp4.parent / f".{output_mp4.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.mp4"
+    try:
+        with tempfile.TemporaryDirectory(prefix="cutstudio_optrender_") as td:
+            tmp_video = Path(td) / "optical_video_only.mp4" if (copy_audio and meta["has_audio"]) else tmp_final_mp4
 
-        dec_cmd = [get_ffmpeg_bin(), "-hide_banner", "-loglevel", "error"]
-        if clip_start_sec > 1e-4:
-            dec_cmd += ["-ss", f"{clip_start_sec:.4f}"]
-        dec_cmd += [
-            "-t", f"{eff_dur + 0.08:.4f}",
-            "-i", str(input_mp4),
-            "-an",
-            "-vf", f"fps={eff_fps:.4f},scale={eff_w}:{eff_h}:flags=lanczos",
-            "-frames:v", str(n_frames),
-            "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
-        ]
-
-        enc_cmd = [
-            get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{eff_w}x{eff_h}", "-r", f"{eff_fps:.4f}", "-i", "pipe:0",
-            "-an", "-frames:v", str(n_frames),
-            "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
-            "-c:v", "libx264", "-preset", "fast", "-crf", str(int(video_crf)), "-pix_fmt", "yuv420p",
-            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
-            "-movflags", "+faststart",
-            str(tmp_video),
-        ]
-
-        dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-        assert dec_proc.stdout is not None and enc_proc.stdin is not None
-
-        f_bytes = eff_w * eff_h * 3
-        frames_written = 0
-        last_frame: np.ndarray | None = None
-        try:
-            for fi in range(n_frames):
-                buf = dec_proc.stdout.read(f_bytes)
-                if len(buf) < f_bytes:
-                    if last_frame is None:
-                        break
-                    frame = last_frame.copy()
-                else:
-                    frame = np.frombuffer(buf, dtype=np.uint8).reshape((eff_h, eff_w, 3)).copy()
-                    last_frame = frame
-
-                t_sec = fi / eff_fps
-                if active_frame_flags[fi]:
-                    cur_depth_raw = _interp_keyframe_map(depth_keyframes, sorted_depth_kfs, fi) if sorted_depth_kfs else None
-                    cur_matte_raw = _interp_keyframe_map(matte_keyframes, sorted_matte_kfs, fi) if sorted_matte_kfs else None
-
-                    for idx_t, inst in enumerate(instances):
-                        if not inst.is_active(t_sec):
-                            continue
-                        spec = inst.spec
-                        # Kamera-lås forskydning relativt til titlens midtpunkt * parallax_factor
-                        if spec.optical_flow_lock:
-                            rel_dx, rel_dy = title_rel_flow[idx_t].get(fi, (0.0, 0.0))
-                            tdx = rel_dx * float(spec.parallax_factor)
-                            tdy = rel_dy * float(spec.parallax_factor)
-                        else:
-                            tdx, tdy = 0.0, 0.0
-
-                        occ_mask: np.ndarray | None = None
-                        if spec.occlusion_mode in ("depth", "depth_and_matte"):
-                            d_src = static_depth.get(spec.id, cur_depth_raw)
-                            if d_src is not None:
-                                occ_d = refine_depth_occlusion_mask(
-                                    d_src,
-                                    frame,
-                                    threshold=float(spec.depth_threshold),
-                                    softness=float(spec.depth_softness),
-                                    edge_refine=bool(spec.occlusion_edge_refine) and not proxy_fast,
-                                    feather_px=float(spec.occlusion_feather_px),
-                                )
-                                occ_mask = occ_d
-
-                        if spec.occlusion_mode in ("foreground_matte", "depth_and_matte"):
-                            m_src = static_matte.get(spec.id, cur_matte_raw)
-                            if m_src is not None:
-                                occ_m = m_src
-                                if spec.occlusion_feather_px > 0.2:
-                                    occ_m = _gaussian_blur(occ_m, float(spec.occlusion_feather_px) * 0.55)
-                                occ_mask = occ_m if occ_mask is None else np.maximum(occ_mask, occ_m)
-
-                        frame = inst.composite_on_frame(
-                            frame,
-                            t_sec,
-                            fi,
-                            track_dx=tdx,
-                            track_dy=tdy,
-                            occlusion_mask_full=occ_mask,
-                            proxy_fast=proxy_fast,
-                        )
-
-                enc_proc.stdin.write(frame.tobytes())
-                frames_written += 1
-                if progress_cb and (fi % max(1, int(round(eff_fps))) == 0 or fi == n_frames - 1):
-                    progress_cb("optical_titles", fi + 1, n_frames, f"Optical title frame {fi + 1}/{n_frames}")
-        finally:
-            try:
-                dec_proc.stdout.close()
-            except Exception:
-                pass
-            try:
-                enc_proc.stdin.close()
-            except Exception:
-                pass
-            dec_proc.wait()
-            enc_err = enc_proc.stderr.read().decode("utf-8", "ignore") if enc_proc.stderr else ""
-            enc_rc = enc_proc.wait()
-            if enc_rc != 0:
-                raise RuntimeError(f"Optical titles FFmpeg-encoding fejlede (rc={enc_rc}): {enc_err[-300:]}")
-
-        # Mux eksakt kildelyd (tabsfri stream-copy på fuld video, præcis AAC på udsnit)
-        if copy_audio and meta["has_audio"] and tmp_video != output_mp4:
-            is_full_video = (clip_start_sec <= 1e-4) and (clip_duration_sec is None)
-            mux_cmd = [
-                get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
-                "-i", str(tmp_video),
-            ]
-            if not is_full_video and clip_start_sec > 1e-4:
-                mux_cmd += ["-ss", f"{clip_start_sec:.4f}"]
-            if not is_full_video:
-                mux_cmd += ["-t", f"{frames_written / eff_fps:.4f}"]
-            mux_cmd += [
+            dec_cmd = [get_ffmpeg_bin(), "-hide_banner", "-loglevel", "error"]
+            if clip_start_sec > 1e-4:
+                dec_cmd += ["-ss", f"{clip_start_sec:.4f}"]
+            dec_cmd += [
+                "-t", f"{eff_dur + 0.08:.4f}",
                 "-i", str(input_mp4),
-                "-map", "0:v:0", "-map", "1:a:0",
-                "-c:v", "copy",
-                *(["-c:a", "copy"] if is_full_video else ["-c:a", "aac", "-b:a", "256k"]),
-                "-shortest", "-movflags", "+faststart",
-                str(output_mp4),
+                "-an",
+                "-vf", f"fps={eff_fps:.4f},scale={eff_w}:{eff_h}:flags=lanczos",
+                "-frames:v", str(n_frames),
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
             ]
-            subprocess.run(mux_cmd, check=True)
+
+            enc_cmd = [
+                get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{eff_w}x{eff_h}", "-r", f"{eff_fps:.4f}", "-i", "pipe:0",
+                "-an", "-frames:v", str(n_frames),
+                "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+                "-c:v", "libx264", "-preset", "fast", "-crf", str(int(video_crf)), "-pix_fmt", "yuv420p",
+                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+                "-movflags", "+faststart",
+                str(tmp_video),
+            ]
+
+            dec_proc = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            enc_proc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+            assert dec_proc.stdout is not None and enc_proc.stdin is not None
+
+            f_bytes = eff_w * eff_h * 3
+            frames_written = 0
+            last_frame: np.ndarray | None = None
+            try:
+                for fi in range(n_frames):
+                    buf = dec_proc.stdout.read(f_bytes)
+                    if len(buf) < f_bytes:
+                        if last_frame is None:
+                            break
+                        frame = last_frame.copy()
+                    else:
+                        frame = np.frombuffer(buf, dtype=np.uint8).reshape((eff_h, eff_w, 3)).copy()
+                        last_frame = frame
+
+                    t_sec = fi / eff_fps
+                    if active_frame_flags[fi]:
+                        cur_depth_raw = _interp_keyframe_map(depth_keyframes, sorted_depth_kfs, fi) if sorted_depth_kfs else None
+                        cur_matte_raw = _interp_keyframe_map(matte_keyframes, sorted_matte_kfs, fi) if sorted_matte_kfs else None
+
+                        for idx_t, inst in enumerate(instances):
+                            if not inst.is_active(t_sec):
+                                continue
+                            spec = inst.spec
+                            # Kamera-lås forskydning relativt til titlens midtpunkt * parallax_factor
+                            if spec.optical_flow_lock:
+                                rel_dx, rel_dy = title_rel_flow[idx_t].get(fi, (0.0, 0.0))
+                                tdx = rel_dx * float(spec.parallax_factor)
+                                tdy = rel_dy * float(spec.parallax_factor)
+                            else:
+                                tdx, tdy = 0.0, 0.0
+
+                            occ_mask: np.ndarray | None = None
+                            if spec.occlusion_mode in ("depth", "depth_and_matte"):
+                                d_src = static_depth.get(spec.id, cur_depth_raw)
+                                if d_src is not None:
+                                    occ_d = refine_depth_occlusion_mask(
+                                        d_src,
+                                        frame,
+                                        threshold=float(spec.depth_threshold),
+                                        softness=float(spec.depth_softness),
+                                        edge_refine=bool(spec.occlusion_edge_refine) and not proxy_fast,
+                                        feather_px=float(spec.occlusion_feather_px),
+                                    )
+                                    occ_mask = occ_d
+
+                            if spec.occlusion_mode in ("foreground_matte", "depth_and_matte"):
+                                m_src = static_matte.get(spec.id, cur_matte_raw)
+                                if m_src is not None:
+                                    occ_m = m_src
+                                    if spec.occlusion_feather_px > 0.2:
+                                        occ_m = _gaussian_blur(occ_m, float(spec.occlusion_feather_px) * 0.55)
+                                    occ_mask = occ_m if occ_mask is None else np.maximum(occ_mask, occ_m)
+
+                            frame = inst.composite_on_frame(
+                                frame,
+                                t_sec,
+                                fi,
+                                track_dx=tdx,
+                                track_dy=tdy,
+                                occlusion_mask_full=occ_mask,
+                                proxy_fast=proxy_fast,
+                            )
+
+                    enc_proc.stdin.write(frame.tobytes())
+                    frames_written += 1
+                    if progress_cb and (fi % max(1, int(round(eff_fps))) == 0 or fi == n_frames - 1):
+                        progress_cb("optical_titles", fi + 1, n_frames, f"Optical title frame {fi + 1}/{n_frames}")
+            finally:
+                try:
+                    dec_proc.stdout.close()
+                except Exception:
+                    pass
+                try:
+                    enc_proc.stdin.close()
+                except Exception:
+                    pass
+                dec_proc.wait()
+                enc_err = enc_proc.stderr.read().decode("utf-8", "ignore") if enc_proc.stderr else ""
+                enc_rc = enc_proc.wait()
+                if enc_rc != 0:
+                    raise RuntimeError(f"Optical titles FFmpeg-encoding fejlede (rc={enc_rc}): {enc_err[-300:]}")
+
+            # Mux eksakt kildelyd (tabsfri stream-copy på fuld video, præcis AAC på udsnit)
+            if copy_audio and meta["has_audio"] and tmp_video != tmp_final_mp4:
+                is_full_video = (clip_start_sec <= 1e-4) and (clip_duration_sec is None)
+                mux_cmd = [
+                    get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(tmp_video),
+                ]
+                if not is_full_video and clip_start_sec > 1e-4:
+                    mux_cmd += ["-ss", f"{clip_start_sec:.4f}"]
+                if not is_full_video:
+                    mux_cmd += ["-t", f"{frames_written / eff_fps:.4f}"]
+                mux_cmd += [
+                    "-i", str(input_mp4),
+                    "-map", "0:v:0", "-map", "1:a:0",
+                    "-c:v", "copy",
+                    *(["-c:a", "copy"] if is_full_video else ["-c:a", "aac", "-b:a", "256k"]),
+                    "-shortest", "-movflags", "+faststart",
+                    str(tmp_final_mp4),
+                ]
+                subprocess.run(mux_cmd, check=True)
+        os.replace(tmp_final_mp4, output_mp4)
+    finally:
+        if tmp_final_mp4.exists():
+            try:
+                tmp_final_mp4.unlink()
+            except OSError:
+                pass
 
     all_rel = [pt for d in title_rel_flow for pt in d.values()]
     max_flow_dx = max((abs(x[0]) for x in all_rel), default=0.0)

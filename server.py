@@ -40,7 +40,7 @@ from cutstudio.inspect import (
 )
 from cutstudio.media_bin import get_ffmpeg_bin, has_filter
 from cutstudio.presets import EDIT_PRESETS, apply_edit_preset
-from cutstudio.project_store import ProjectStore, atomic_write_text, safe_subpath, slugify
+from cutstudio.project_store import ProjectStore, atomic_write_text, next_split_segment_id, safe_subpath, slugify
 from cutstudio.qa import validate_timeline_qa
 from cutstudio.renderer import render_timeline
 from cutstudio.schema import aspect_dimensions
@@ -522,11 +522,12 @@ def make_handler(store: ProjectStore):
                     self.send_error(HTTPStatus.NOT_FOUND)
                     return
                 pid, tid, sid = m_del.group(1), m_del.group(2), m_del.group(3)
-                tl = store.load_timeline(pid, tid)
-                data = tl.model_dump()
-                data["v1_segments"] = [s for s in data["v1_segments"] if s["id"] != sid]
-                new_tl = Timeline.model_validate(data)
-                store.save_timeline(pid, tid, new_tl, snapshot=True)
+                with store.timeline_lock(pid, tid):
+                    tl = store.load_timeline(pid, tid)
+                    data = tl.model_dump()
+                    data["v1_segments"] = [s for s in data["v1_segments"] if s["id"] != sid]
+                    new_tl = Timeline.model_validate(data)
+                    store.save_timeline(pid, tid, new_tl, snapshot=True)
                 self.send_json({"ok": True, "segments": len(new_tl.v1_segments), "total_duration_sec": new_tl.total_duration_sec})
             except PermissionError as exc:
                 self.send_json({"error": str(exc)}, status=403)
@@ -542,6 +543,7 @@ def make_handler(store: ProjectStore):
                 body = self.read_json_body()
 
                 if path == "/api/projects":
+                    overwrite = bool(body.get("overwrite", False))
                     if body.get("external_path"):
                         cfg = store.register_external_project(
                             project_id=body.get("id") or body["name"],
@@ -549,6 +551,7 @@ def make_handler(store: ProjectStore):
                             name=body["name"],
                             description=body.get("description", ""),
                             read_only_edits=bool(body.get("read_only_edits", False)),
+                            overwrite=overwrite,
                         )
                     else:
                         cfg = store.create_project(
@@ -557,6 +560,7 @@ def make_handler(store: ProjectStore):
                             description=body.get("description", ""),
                             default_fps=float(body.get("default_fps", 25.0)),
                             default_aspect=body.get("default_aspect", "16:9"),
+                            overwrite=overwrite,
                         )
                     self.send_json({"ok": True, "project": cfg.model_dump()})
                     return
@@ -592,11 +596,12 @@ def make_handler(store: ProjectStore):
                 if m_create_tl:
                     pid = m_create_tl.group(1)
                     clone_from = body.get("clone_from")
+                    overwrite = bool(body.get("overwrite", False))
                     if clone_from:
                         src = store.load_timeline(pid, clone_from)
                         new_ver = body.get("version") or _bump_version_str(src.version)
                         new_id = slugify(body.get("timeline_id") or f"{src.name}_{new_ver}")
-                        if store.timeline_path(pid, new_id).exists():
+                        if store.timeline_path(pid, new_id).exists() and not overwrite:
                             new_id = slugify(f"{new_id}_{dt.datetime.now().strftime('%H%M%S')}")
                         new_tl = src.model_copy(update={"version": new_ver})
                     else:
@@ -610,88 +615,97 @@ def make_handler(store: ProjectStore):
                             name=name, version=new_ver, description=body.get("description", ""),
                             fps=cfg.default_fps, aspect_ratio=aspect, width=w, height=h, look_lut=cfg.default_lut,
                         )
-                    store.save_timeline(pid, new_id, new_tl, snapshot=False)
+                    with store.timeline_lock(pid, new_id):
+                        if store.timeline_path(pid, new_id).exists() and not overwrite:
+                            raise FileExistsError(
+                                f"Tidslinje '{new_id}' findes allerede i projekt '{pid}'. Brug overwrite=true for at overskrive."
+                            )
+                        store.save_timeline(pid, new_id, new_tl, snapshot=store.timeline_path(pid, new_id).exists(), reason="create_timeline_overwrite")
                     self.send_json({"ok": True, "timeline_id": new_id})
                     return
 
                 m_music = re.fullmatch(r"/api/timeline/([^/]+)/([^/]+)/music", path)
                 if m_music:
                     pid, tid = m_music.group(1), m_music.group(2)
-                    tl = store.load_timeline(pid, tid)
-                    src_rel = str(body["source_path"])
-                    in_s = max(0.0, float(body.get("in_sec", 0.0)))
-                    gain_db = float(body.get("gain_db", -7.5))
-                    fade_in = float(body.get("fade_in_sec", 0.12))
-                    fade_out = float(body.get("fade_out_sec", 2.5))
-                    dur = max(1.0, tl.total_duration_sec)
-                    mclip = AudioClip(
-                        id=body.get("id") or "music_main",
-                        source_path=src_rel,
-                        timeline_start_sec=0.0,
-                        in_sec=in_s,
-                        out_sec=round(in_s + dur, 3),
-                        gain_db=gain_db,
-                        fade_in_sec=fade_in,
-                        fade_out_sec=fade_out,
-                    )
-                    data = tl.model_dump()
-                    data["a3_music"] = [mclip.model_dump()]
-                    new_tl = Timeline.model_validate(data)
-                    if body.get("auto_duck", False):
-                        kfs = generate_auto_duck_keyframes(new_tl, duck_db=float(body.get("duck_db", -5.5)))
-                        data["a3_music"][0]["volume_keyframes"] = [k.model_dump() for k in kfs]
+                    with store.timeline_lock(pid, tid):
+                        tl = store.load_timeline(pid, tid)
+                        src_rel = str(body["source_path"])
+                        in_s = max(0.0, float(body.get("in_sec", 0.0)))
+                        gain_db = float(body.get("gain_db", -7.5))
+                        fade_in = float(body.get("fade_in_sec", 0.12))
+                        fade_out = float(body.get("fade_out_sec", 2.5))
+                        dur = max(1.0, tl.total_duration_sec)
+                        mclip = AudioClip(
+                            id=body.get("id") or "music_main",
+                            source_path=src_rel,
+                            timeline_start_sec=0.0,
+                            in_sec=in_s,
+                            out_sec=round(in_s + dur, 3),
+                            gain_db=gain_db,
+                            fade_in_sec=fade_in,
+                            fade_out_sec=fade_out,
+                        )
+                        data = tl.model_dump()
+                        data["a3_music"] = [mclip.model_dump()]
                         new_tl = Timeline.model_validate(data)
-                    store.save_timeline(pid, tid, new_tl, snapshot=True)
+                        if body.get("auto_duck", False):
+                            kfs = generate_auto_duck_keyframes(new_tl, duck_db=float(body.get("duck_db", -5.5)))
+                            data["a3_music"][0]["volume_keyframes"] = [k.model_dump() for k in kfs]
+                            new_tl = Timeline.model_validate(data)
+                        store.save_timeline(pid, tid, new_tl, snapshot=True)
                     self.send_json({"ok": True, "keyframes": len(new_tl.a3_music[0].volume_keyframes)})
                     return
 
                 m_title = re.fullmatch(r"/api/timeline/([^/]+)/([^/]+)/title", path)
                 if m_title:
                     pid, tid = m_title.group(1), m_title.group(2)
-                    tl = store.load_timeline(pid, tid)
-                    data = tl.model_dump()
-                    card_id = body.get("id") or f"title_{len(data['v2_titles']) + 1:02d}"
-                    card = TitleCard(
-                        id=card_id,
-                        start_sec=max(0.0, float(body.get("start_sec", 0.0))),
-                        duration_sec=max(0.4, float(body.get("duration_sec", 3.4))),
-                        title=str(body["title"]).strip(),
-                        subtitle=(str(body["subtitle"]).strip() if body.get("subtitle") else None),
-                        text_color=str(body.get("text_color") or "#6E5075"),
-                        bg_color=str(body.get("bg_color") or "#F4EFE6"),
-                        transparent_overlay=bool(body.get("transparent_overlay", True)),
-                    )
-                    data["v2_titles"].append(card.model_dump())
-                    new_tl = Timeline.model_validate(data)
-                    store.save_timeline(pid, tid, new_tl, snapshot=True)
+                    with store.timeline_lock(pid, tid):
+                        tl = store.load_timeline(pid, tid)
+                        data = tl.model_dump()
+                        card_id = body.get("id") or f"title_{len(data['v2_titles']) + 1:02d}"
+                        card = TitleCard(
+                            id=card_id,
+                            start_sec=max(0.0, float(body.get("start_sec", 0.0))),
+                            duration_sec=max(0.4, float(body.get("duration_sec", 3.4))),
+                            title=str(body["title"]).strip(),
+                            subtitle=(str(body["subtitle"]).strip() if body.get("subtitle") else None),
+                            text_color=str(body.get("text_color") or "#6E5075"),
+                            bg_color=str(body.get("bg_color") or "#F4EFE6"),
+                            transparent_overlay=bool(body.get("transparent_overlay", True)),
+                        )
+                        data["v2_titles"].append(card.model_dump())
+                        new_tl = Timeline.model_validate(data)
+                        store.save_timeline(pid, tid, new_tl, snapshot=True)
                     self.send_json({"ok": True, "card_id": card.id})
                     return
 
                 m_trim = re.fullmatch(r"/api/timeline/([^/]+)/([^/]+)/segment/trim", path)
                 if m_trim:
                     pid, tid = m_trim.group(1), m_trim.group(2)
-                    tl = store.load_timeline(pid, tid)
-                    data = tl.model_dump()
                     sid = body["segment_id"]
-                    seg = next((s for s in data["v1_segments"] if s["id"] == sid), None)
-                    if not seg:
-                        raise FileNotFoundError(f"Segment '{sid}' ikke fundet.")
-                    for fld in ("in_sec", "out_sec", "speed", "layout_mode", "audio_gain_db", "gamma", "brightness", "stabilize", "zoom_start", "zoom_end", "bg_color", "note", "scene"):
-                        if fld in body and body[fld] is not None:
-                            seg[fld] = body[fld]
-                    new_tl = Timeline.model_validate(data)
-                    store.save_timeline(pid, tid, new_tl, snapshot=True)
+                    with store.timeline_lock(pid, tid):
+                        tl = store.load_timeline(pid, tid)
+                        data = tl.model_dump()
+                        seg = next((s for s in data["v1_segments"] if s["id"] == sid), None)
+                        if not seg:
+                            raise FileNotFoundError(f"Segment '{sid}' ikke fundet.")
+                        for fld in ("in_sec", "out_sec", "speed", "layout_mode", "audio_gain_db", "gamma", "brightness", "stabilize", "zoom_start", "zoom_end", "bg_color", "note", "scene"):
+                            if fld in body and body[fld] is not None:
+                                seg[fld] = body[fld]
+                        new_tl = Timeline.model_validate(data)
+                        store.save_timeline(pid, tid, new_tl, snapshot=True)
                     self.send_json({"ok": True, "total_duration_sec": new_tl.total_duration_sec})
                     return
 
                 m_preset = re.fullmatch(r"/api/timeline/([^/]+)/([^/]+)/preset", path)
                 if m_preset:
                     pid, tid = m_preset.group(1), m_preset.group(2)
-                    tl = store.load_timeline(pid, tid)
                     preset_name = str(body["preset"])
                     seg_ids = body.get("segment_ids")
-                    new_tl, touched = apply_edit_preset(tl, preset_name, segment_ids=seg_ids)
-                    store.save_timeline(pid, tid, new_tl, snapshot=True)
+                    with store.timeline_lock(pid, tid):
+                        tl = store.load_timeline(pid, tid)
+                        new_tl, touched = apply_edit_preset(tl, preset_name, segment_ids=seg_ids)
+                        store.save_timeline(pid, tid, new_tl, snapshot=True)
                     self.send_json({"ok": True, "preset": preset_name, "updated_ids": touched})
                     return
 
@@ -716,62 +730,66 @@ def make_handler(store: ProjectStore):
                 m_split = re.fullmatch(r"/api/timeline/([^/]+)/([^/]+)/segment/split", path)
                 if m_split:
                     pid, tid = m_split.group(1), m_split.group(2)
-                    tl = store.load_timeline(pid, tid)
                     sid = body["segment_id"]
                     at_sec = float(body["at_timeline_sec"])
-                    it = next((x for x in tl.computed_v1_layout() if x["segment"].id == sid), None)
-                    if not it:
-                        raise FileNotFoundError(f"Segment '{sid}' ikke fundet.")
-                    t0, t1 = float(it["timeline_start"]), float(it["timeline_end"])
-                    if not (t0 + 0.08 < at_sec < t1 - 0.08):
-                        raise ValueError(f"Split-tid {at_sec:.2f}s skal ligge inden for [{t0:.2f}, {t1:.2f}]s.")
-                    seg: VideoSegment = it["segment"]
-                    split_src = quantize_to_fps(seg.in_sec + (at_sec - t0) * seg.speed, tl.fps)
-                    part_a = seg.model_copy(update={"out_sec": split_src})
-                    part_b = seg.model_copy(update={"id": f"{seg.id}_b", "in_sec": split_src, "transition_in": "cut"})
-                    data = tl.model_dump()
-                    pos = next(i for i, s in enumerate(data["v1_segments"]) if s["id"] == sid)
-                    data["v1_segments"][pos : pos + 1] = [part_a.model_dump(), part_b.model_dump()]
-                    new_tl = Timeline.model_validate(data)
-                    store.save_timeline(pid, tid, new_tl, snapshot=True)
-                    self.send_json({"ok": True, "segments": len(new_tl.v1_segments)})
+                    with store.timeline_lock(pid, tid):
+                        tl = store.load_timeline(pid, tid)
+                        it = next((x for x in tl.computed_v1_layout() if x["segment"].id == sid), None)
+                        if not it:
+                            raise FileNotFoundError(f"Segment '{sid}' ikke fundet.")
+                        t0, t1 = float(it["timeline_start"]), float(it["timeline_end"])
+                        if not (t0 + 0.08 < at_sec < t1 - 0.08):
+                            raise ValueError(f"Split-tid {at_sec:.2f}s skal ligge inden for [{t0:.2f}, {t1:.2f}]s.")
+                        seg: VideoSegment = it["segment"]
+                        split_src = quantize_to_fps(seg.in_sec + (at_sec - t0) * seg.speed, tl.fps)
+                        new_seg_id = next_split_segment_id(seg.id, {s.id for s in tl.v1_segments})
+                        part_a = seg.model_copy(update={"out_sec": split_src})
+                        part_b = seg.model_copy(update={"id": new_seg_id, "in_sec": split_src, "transition_in": "cut"})
+                        data = tl.model_dump()
+                        pos = next(i for i, s in enumerate(data["v1_segments"]) if s["id"] == sid)
+                        data["v1_segments"][pos : pos + 1] = [part_a.model_dump(), part_b.model_dump()]
+                        new_tl = Timeline.model_validate(data)
+                        store.save_timeline(pid, tid, new_tl, snapshot=True)
+                    self.send_json({"ok": True, "segments": len(new_tl.v1_segments), "new_segment_id": new_seg_id})
                     return
 
                 m_reord = re.fullmatch(r"/api/timeline/([^/]+)/([^/]+)/segment/reorder", path)
                 if m_reord:
                     pid, tid = m_reord.group(1), m_reord.group(2)
-                    tl = store.load_timeline(pid, tid)
-                    by_id = {s.id: s for s in tl.v1_segments}
                     order = list(body["order"])
-                    if set(order) != set(by_id.keys()):
-                        raise ValueError("order skal matche eksisterende segment-ID'er.")
-                    data = tl.model_dump()
-                    data["v1_segments"] = [by_id[s].model_dump() for s in order]
-                    new_tl = Timeline.model_validate(data)
-                    store.save_timeline(pid, tid, new_tl, snapshot=True)
+                    with store.timeline_lock(pid, tid):
+                        tl = store.load_timeline(pid, tid)
+                        by_id = {s.id: s for s in tl.v1_segments}
+                        if set(order) != set(by_id.keys()):
+                            raise ValueError("order skal matche eksisterende segment-ID'er.")
+                        data = tl.model_dump()
+                        data["v1_segments"] = [by_id[s].model_dump() for s in order]
+                        new_tl = Timeline.model_validate(data)
+                        store.save_timeline(pid, tid, new_tl, snapshot=True)
                     self.send_json({"ok": True})
                     return
 
                 m_add = re.fullmatch(r"/api/timeline/([^/]+)/([^/]+)/segment/add", path)
                 if m_add:
                     pid, tid = m_add.group(1), m_add.group(2)
-                    tl = store.load_timeline(pid, tid)
                     idx = store.load_index(pid)
                     clip = idx.by_id().get(body["clip_id"])
                     if not clip:
                         raise FileNotFoundError(f"Ukendt clip_id '{body['clip_id']}'.")
                     in_s = float(body.get("in_sec", 0.0))
                     out_s = float(body.get("out_sec", min(clip.duration_sec, in_s + 3.0)))
-                    new_id = body.get("id") or f"seg_{len(tl.v1_segments) + 1:02d}"
-                    seg = VideoSegment(
-                        id=new_id, clip_id=clip.clip_id,
-                        scene=body.get("scene") or (clip.analysis.location or "Nyt klip"),
-                        in_sec=in_s, out_sec=out_s, layout_mode=body.get("layout_mode", "postcard"),
-                    )
-                    data = tl.model_dump()
-                    data["v1_segments"].append(seg.model_dump())
-                    new_tl = Timeline.model_validate(data)
-                    store.save_timeline(pid, tid, new_tl, snapshot=True)
+                    with store.timeline_lock(pid, tid):
+                        tl = store.load_timeline(pid, tid)
+                        new_id = body.get("id") or f"seg_{len(tl.v1_segments) + 1:02d}"
+                        seg = VideoSegment(
+                            id=new_id, clip_id=clip.clip_id,
+                            scene=body.get("scene") or (clip.analysis.location or "Nyt klip"),
+                            in_sec=in_s, out_sec=out_s, layout_mode=body.get("layout_mode", "postcard"),
+                        )
+                        data = tl.model_dump()
+                        data["v1_segments"].append(seg.model_dump())
+                        new_tl = Timeline.model_validate(data)
+                        store.save_timeline(pid, tid, new_tl, snapshot=True)
                     self.send_json({"ok": True, "segment_id": new_id})
                     return
 

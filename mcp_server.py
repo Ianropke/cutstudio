@@ -59,7 +59,7 @@ from cutstudio.portal_chain import (
     render_portal_transition_strip,
 )
 from cutstudio.presets import EDIT_PRESETS, apply_edit_preset, assemble_timelines, clone_aspect_variant
-from cutstudio.project_store import ProjectStore, safe_subpath, slugify
+from cutstudio.project_store import ProjectStore, next_split_segment_id, safe_subpath, slugify
 from cutstudio.qa import validate_timeline_qa
 from cutstudio.renderer import render_timeline
 from cutstudio.schema import (
@@ -133,6 +133,7 @@ def tool_list_projects(_args: dict) -> dict:
 
 def tool_create_project(args: dict) -> dict:
     store = _get_store()
+    overwrite = bool(args.get("overwrite", False))
     if args.get("externalPath"):
         cfg = store.register_external_project(
             project_id=args.get("projectId") or args["name"],
@@ -140,6 +141,7 @@ def tool_create_project(args: dict) -> dict:
             name=args["name"],
             description=args.get("description", ""),
             read_only_edits=bool(args.get("readOnlyEdits", False)),
+            overwrite=overwrite,
         )
     else:
         cfg = store.create_project(
@@ -148,6 +150,7 @@ def tool_create_project(args: dict) -> dict:
             description=args.get("description", ""),
             default_fps=float(validate_fps(args.get("fps"), default=25)),
             default_aspect=args.get("aspect", "16:9"),
+            overwrite=overwrite,
         )
     return _text_res({"ok": True, "project": cfg.model_dump(), "root": str(store.resolve_project_root(cfg.id))})
 
@@ -236,6 +239,7 @@ def tool_create_timeline(args: dict) -> dict:
     store = _get_store()
     pid = args["projectId"]
     tid = slugify(args["timelineId"])
+    overwrite = bool(args.get("overwrite", False))
     cfg = store.get_config(pid)
     aspect = args.get("aspect", cfg.default_aspect)
     w, h = aspect_dimensions(aspect)
@@ -253,135 +257,166 @@ def tool_create_timeline(args: dict) -> dict:
         mute_music_track_on_export=bool(args.get("muteMusicOnExport", False)),
         planned_silent_tail_sec=float(args.get("silentTailMs", 0)) / 1000.0 if args.get("silentTailMs") is not None else float(args.get("plannedSilentTailSec", 0.0)),
     )
-    return _text_res(_save_and_summarize(store, pid, tid, tl))
+    with store.timeline_lock(pid, tid):
+        tl_path = store.timeline_path(pid, tid)
+        prev = None
+        if tl_path.exists():
+            if not overwrite:
+                raise FileExistsError(
+                    f"Tidslinje '{tid}' findes allerede i projekt '{pid}'. Brug overwrite=true for at overskrive (gemmer snapshot)."
+                )
+            try:
+                prev = store.load_timeline(pid, tid)
+            except Exception:
+                prev = None
+            store.save_timeline(pid, tid, tl, snapshot=True, reason="create_timeline_overwrite")
+            diff = store.diff_timelines(prev, tl, prev.version, tl.version).model_dump() if prev else None
+            return _text_res({
+                "ok": True,
+                "projectId": pid,
+                "timelineId": tid,
+                "duration_sec": round(tl.total_duration_sec, 3),
+                "segments": len(tl.v1_segments),
+                "diff": diff,
+            })
+        return _text_res(_save_and_summarize(store, pid, tid, tl))
 
 
 def tool_upsert_segment(args: dict) -> dict:
     store = _get_store()
     pid, tid = args["projectId"], args["timelineId"]
-    prev = store.load_timeline(pid, tid)
     idx = store.load_index(pid)
-    data = prev.model_dump()
-    segs = data["v1_segments"]
     seg_payload = dict(args["segment"])
     if seg_payload["clip_id"] not in idx.by_id():
         raise KeyError(f"Ukendt clip_id: '{seg_payload['clip_id']}'")
     new_seg = VideoSegment.model_validate(seg_payload).model_dump()
+    with store.timeline_lock(pid, tid):
+        prev = store.load_timeline(pid, tid)
+        data = prev.model_dump()
+        segs = data["v1_segments"]
 
-    existing_i = next((i for i, s in enumerate(segs) if s["id"] == new_seg["id"]), None)
-    if existing_i is not None:
-        segs[existing_i] = new_seg
-    elif args.get("insertAt") is not None:
-        pos = max(0, min(len(segs), int(args["insertAt"])))
-        segs.insert(pos, new_seg)
-    else:
-        segs.append(new_seg)
+        existing_i = next((i for i, s in enumerate(segs) if s["id"] == new_seg["id"]), None)
+        if existing_i is not None:
+            segs[existing_i] = new_seg
+        elif args.get("insertAt") is not None:
+            pos = max(0, min(len(segs), int(args["insertAt"])))
+            segs.insert(pos, new_seg)
+        else:
+            segs.append(new_seg)
 
-    new_tl = Timeline.model_validate(data)
-    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+        new_tl = Timeline.model_validate(data)
+        return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
 
 def tool_trim_segment(args: dict) -> dict:
     store = _get_store()
     pid, tid, sid = args["projectId"], args["timelineId"], args["segmentId"]
-    prev = store.load_timeline(pid, tid)
-    data = prev.model_dump()
-    seg = next((s for s in data["v1_segments"] if s["id"] == sid), None)
-    if seg is None:
-        raise KeyError(f"Segment '{sid}' ikke fundet i '{tid}'.")
-    for k_arg, k_fld in (
-        ("inSec", "in_sec"),
-        ("outSec", "out_sec"),
-        ("speed", "speed"),
-        ("layoutMode", "layout_mode"),
-        ("audioGainDb", "audio_gain_db"),
-        ("audioInOffset", "audio_in_offset"),
-        ("audioOutOffset", "audio_out_offset"),
-        ("transitionIn", "transition_in"),
-        ("gamma", "gamma"),
-        ("brightness", "brightness"),
-        ("stabilize", "stabilize"),
-        ("zoomStart", "zoom_start"),
-        ("zoomEnd", "zoom_end"),
-        ("zoomEase", "zoom_ease"),
-        ("zoomAnchorX", "zoom_anchor_x"),
-        ("zoomAnchorY", "zoom_anchor_y"),
-        ("speedRamp", "speed_ramp"),
-        ("speedRampStrength", "speed_ramp_strength"),
-        ("transitionDurationSec", "transition_duration_sec"),
-        ("videoOverride", "video_override"),
-        ("videoOverrideOffsetSec", "video_override_offset_sec"),
-        ("videoOverrideIsTimelineSpeed", "video_override_is_timeline_speed"),
-        ("libraryRefs", "library_refs"),
-        ("note", "note"),
-    ):
-        if k_arg in args and args[k_arg] is not None:
-            seg[k_fld] = args[k_arg]
-    new_tl = Timeline.model_validate(data)
-    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+    with store.timeline_lock(pid, tid):
+        prev = store.load_timeline(pid, tid)
+        data = prev.model_dump()
+        seg = next((s for s in data["v1_segments"] if s["id"] == sid), None)
+        if seg is None:
+            raise KeyError(f"Segment '{sid}' ikke fundet i '{tid}'.")
+        for k_arg, k_fld in (
+            ("inSec", "in_sec"),
+            ("outSec", "out_sec"),
+            ("speed", "speed"),
+            ("layoutMode", "layout_mode"),
+            ("audioGainDb", "audio_gain_db"),
+            ("audioInOffset", "audio_in_offset"),
+            ("audioOutOffset", "audio_out_offset"),
+            ("transitionIn", "transition_in"),
+            ("gamma", "gamma"),
+            ("brightness", "brightness"),
+            ("stabilize", "stabilize"),
+            ("zoomStart", "zoom_start"),
+            ("zoomEnd", "zoom_end"),
+            ("zoomEase", "zoom_ease"),
+            ("zoomAnchorX", "zoom_anchor_x"),
+            ("zoomAnchorY", "zoom_anchor_y"),
+            ("speedRamp", "speed_ramp"),
+            ("speedRampStrength", "speed_ramp_strength"),
+            ("transitionDurationSec", "transition_duration_sec"),
+            ("videoOverride", "video_override"),
+            ("videoOverrideOffsetSec", "video_override_offset_sec"),
+            ("videoOverrideIsTimelineSpeed", "video_override_is_timeline_speed"),
+            ("libraryRefs", "library_refs"),
+            ("note", "note"),
+        ):
+            if k_arg in args and args[k_arg] is not None:
+                seg[k_fld] = args[k_arg]
+        new_tl = Timeline.model_validate(data)
+        return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
 
 def tool_split_segment(args: dict) -> dict:
     store = _get_store()
     pid, tid, sid = args["projectId"], args["timelineId"], args["segmentId"]
-    prev = store.load_timeline(pid, tid)
     at_tl_sec = float(args["atTimelineSec"])
-    layout = prev.computed_v1_layout()
-    target_item = next((it for it in layout if it["segment"].id == sid), None)
-    if target_item is None:
-        raise KeyError(f"Segment '{sid}' ikke fundet.")
-    t_start = float(target_item["timeline_start"])
-    t_end = float(target_item["timeline_end"])
-    if not (t_start + 0.08 < at_tl_sec < t_end - 0.08):
-        raise ValueError(f"atTimelineSec={at_tl_sec:.2f}s skal ligge inden for [{t_start:.2f}, {t_end:.2f}]s.")
+    with store.timeline_lock(pid, tid):
+        prev = store.load_timeline(pid, tid)
+        layout = prev.computed_v1_layout()
+        target_item = next((it for it in layout if it["segment"].id == sid), None)
+        if target_item is None:
+            raise KeyError(f"Segment '{sid}' ikke fundet.")
+        t_start = float(target_item["timeline_start"])
+        t_end = float(target_item["timeline_end"])
+        if not (t_start + 0.08 < at_tl_sec < t_end - 0.08):
+            raise ValueError(f"atTimelineSec={at_tl_sec:.2f}s skal ligge inden for [{t_start:.2f}, {t_end:.2f}]s.")
 
-    seg: VideoSegment = target_item["segment"]
-    split_src = quantize_to_fps(seg.in_sec + (at_tl_sec - t_start) * seg.speed, prev.fps)
-    part_a = seg.model_copy(update={"out_sec": split_src})
-    part_b = seg.model_copy(update={"id": f"{seg.id}_b", "in_sec": split_src, "transition_in": "cut"})
+        seg: VideoSegment = target_item["segment"]
+        split_src = quantize_to_fps(seg.in_sec + (at_tl_sec - t_start) * seg.speed, prev.fps)
+        new_seg_id = next_split_segment_id(seg.id, {s.id for s in prev.v1_segments})
+        part_a = seg.model_copy(update={"out_sec": split_src})
+        part_b = seg.model_copy(update={"id": new_seg_id, "in_sec": split_src, "transition_in": "cut"})
 
-    data = prev.model_dump()
-    pos = next(i for i, s in enumerate(data["v1_segments"]) if s["id"] == sid)
-    data["v1_segments"][pos : pos + 1] = [part_a.model_dump(), part_b.model_dump()]
-    new_tl = Timeline.model_validate(data)
-    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+        data = prev.model_dump()
+        pos = next(i for i, s in enumerate(data["v1_segments"]) if s["id"] == sid)
+        data["v1_segments"][pos : pos + 1] = [part_a.model_dump(), part_b.model_dump()]
+        new_tl = Timeline.model_validate(data)
+        res = _save_and_summarize(store, pid, tid, new_tl, prev)
+        res["new_segment_id"] = new_seg_id
+        return _text_res(res)
 
 
 def tool_reorder_segments(args: dict) -> dict:
     store = _get_store()
     pid, tid = args["projectId"], args["timelineId"]
-    prev = store.load_timeline(pid, tid)
-    by_id = {s.id: s for s in prev.v1_segments}
     order = list(args["segmentIds"])
-    if set(order) != set(by_id.keys()) or len(order) != len(by_id):
-        raise ValueError("segmentIds skal indeholde præcis alle eksisterende V1-segmenters ID'er én gang.")
-    data = prev.model_dump()
-    data["v1_segments"] = [by_id[sid].model_dump() for sid in order]
-    new_tl = Timeline.model_validate(data)
-    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+    with store.timeline_lock(pid, tid):
+        prev = store.load_timeline(pid, tid)
+        by_id = {s.id: s for s in prev.v1_segments}
+        if set(order) != set(by_id.keys()) or len(order) != len(by_id):
+            raise ValueError("segmentIds skal indeholde præcis alle eksisterende V1-segmenters ID'er én gang.")
+        data = prev.model_dump()
+        data["v1_segments"] = [by_id[sid].model_dump() for sid in order]
+        new_tl = Timeline.model_validate(data)
+        return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
 
 def tool_delete_segment(args: dict) -> dict:
     store = _get_store()
     pid, tid, sid = args["projectId"], args["timelineId"], args["segmentId"]
-    prev = store.load_timeline(pid, tid)
-    data = prev.model_dump()
-    before = len(data["v1_segments"])
-    data["v1_segments"] = [s for s in data["v1_segments"] if s["id"] != sid]
-    if len(data["v1_segments"]) == before:
-        raise KeyError(f"Segment '{sid}' ikke fundet.")
-    new_tl = Timeline.model_validate(data)
-    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+    with store.timeline_lock(pid, tid):
+        prev = store.load_timeline(pid, tid)
+        data = prev.model_dump()
+        before = len(data["v1_segments"])
+        data["v1_segments"] = [s for s in data["v1_segments"] if s["id"] != sid]
+        if len(data["v1_segments"]) == before:
+            raise KeyError(f"Segment '{sid}' ikke fundet.")
+        new_tl = Timeline.model_validate(data)
+        return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
 
 def tool_apply_edit_preset(args: dict) -> dict:
     store = _get_store()
     pid, tid = args["projectId"], args["timelineId"]
-    prev = store.load_timeline(pid, tid)
-    new_tl, touched = apply_edit_preset(prev, args["preset"], segment_ids=args.get("segmentIds"))
-    res = _save_and_summarize(store, pid, tid, new_tl, prev)
-    res["updated_segments"] = touched
-    return _text_res(res)
+    with store.timeline_lock(pid, tid):
+        prev = store.load_timeline(pid, tid)
+        new_tl, touched = apply_edit_preset(prev, args["preset"], segment_ids=args.get("segmentIds"))
+        res = _save_and_summarize(store, pid, tid, new_tl, prev)
+        res["updated_segments"] = touched
+        return _text_res(res)
 
 
 def tool_assemble_timelines(args: dict) -> dict:
@@ -402,12 +437,13 @@ def tool_assemble_timelines(args: dict) -> dict:
         music_clip=music_clip,
         fps=float(validate_fps(args["fps"])) if args.get("fps") is not None else None,
     )
-    prev = None
-    try:
-        prev = store.load_timeline(pid, out_id)
-    except FileNotFoundError:
-        pass
-    return _text_res(_save_and_summarize(store, pid, out_id, new_tl, prev))
+    with store.timeline_lock(pid, out_id):
+        prev = None
+        try:
+            prev = store.load_timeline(pid, out_id)
+        except FileNotFoundError:
+            pass
+        return _text_res(_save_and_summarize(store, pid, out_id, new_tl, prev))
 
 
 def tool_clone_aspect_variant(args: dict) -> dict:
@@ -416,7 +452,8 @@ def tool_clone_aspect_variant(args: dict) -> dict:
     src_tl = store.load_timeline(pid, args["sourceTimelineId"])
     out_id = slugify(args["outTimelineId"])
     variant = clone_aspect_variant(src_tl, target_aspect=args["targetAspect"], new_version=args.get("version"))
-    return _text_res(_save_and_summarize(store, pid, out_id, variant))
+    with store.timeline_lock(pid, out_id):
+        return _text_res(_save_and_summarize(store, pid, out_id, variant))
 
 
 def tool_resolve_song_guide(args: dict) -> dict:
@@ -578,74 +615,78 @@ def tool_build_beat_synced_reel(args: dict) -> dict:
 def tool_set_audio_track(args: dict) -> dict:
     store = _get_store()
     pid, tid = args["projectId"], args["timelineId"]
-    prev = store.load_timeline(pid, tid)
     track_key = {"vo": "a1_voiceover", "sfx": "a2_sfx", "music": "a3_music"}.get(args["track"])
     if not track_key:
         raise ValueError("track skal være 'vo', 'sfx' eller 'music'.")
     aclip = AudioClip.model_validate(args["clip"]).model_dump()
-    data = prev.model_dump()
-    items = data[track_key]
-    idx_pos = next((i for i, x in enumerate(items) if x["id"] == aclip["id"]), None)
-    if idx_pos is not None:
-        items[idx_pos] = aclip
-    else:
-        items.append(aclip)
-    new_tl = Timeline.model_validate(data)
-    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+    with store.timeline_lock(pid, tid):
+        prev = store.load_timeline(pid, tid)
+        data = prev.model_dump()
+        items = data[track_key]
+        idx_pos = next((i for i, x in enumerate(items) if x["id"] == aclip["id"]), None)
+        if idx_pos is not None:
+            items[idx_pos] = aclip
+        else:
+            items.append(aclip)
+        new_tl = Timeline.model_validate(data)
+        return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
 
 def tool_auto_duck_music(args: dict) -> dict:
     store = _get_store()
     pid, tid = args["projectId"], args["timelineId"]
-    prev = store.load_timeline(pid, tid)
-    if not prev.a3_music:
-        raise ValueError(f"Tidslinje '{tid}' har ingen A3-musikspor at ducke.")
-    windows = [tuple(w) for w in args["windows"]] if args.get("windows") else None
-    kfs = generate_auto_duck_keyframes(
-        prev,
-        duck_db=float(args.get("duckDb", -5.5)),
-        ramp_sec=float(args.get("rampSec", 0.35)),
-        windows=windows,
-    )
-    data = prev.model_dump()
-    target_id = args.get("musicId")
-    for m in data["a3_music"]:
-        if target_id is None or m["id"] == target_id:
-            m["volume_keyframes"] = [k.model_dump() for k in kfs]
-    new_tl = Timeline.model_validate(data)
-    res = _save_and_summarize(store, pid, tid, new_tl, prev)
-    res["keyframes_count"] = len(kfs)
-    return _text_res(res)
+    with store.timeline_lock(pid, tid):
+        prev = store.load_timeline(pid, tid)
+        if not prev.a3_music:
+            raise ValueError(f"Tidslinje '{tid}' har ingen A3-musikspor at ducke.")
+        windows = [tuple(w) for w in args["windows"]] if args.get("windows") else None
+        kfs = generate_auto_duck_keyframes(
+            prev,
+            duck_db=float(args.get("duckDb", -5.5)),
+            ramp_sec=float(args.get("rampSec", 0.35)),
+            windows=windows,
+        )
+        data = prev.model_dump()
+        target_id = args.get("musicId")
+        for m in data["a3_music"]:
+            if target_id is None or m["id"] == target_id:
+                m["volume_keyframes"] = [k.model_dump() for k in kfs]
+        new_tl = Timeline.model_validate(data)
+        res = _save_and_summarize(store, pid, tid, new_tl, prev)
+        res["keyframes_count"] = len(kfs)
+        return _text_res(res)
 
 
 def tool_add_title_card(args: dict) -> dict:
     store = _get_store()
     pid, tid = args["projectId"], args["timelineId"]
-    prev = store.load_timeline(pid, tid)
     card = TitleCard.model_validate(args["card"]).model_dump()
-    data = prev.model_dump()
-    pos = next((i for i, c in enumerate(data["v2_titles"]) if c["id"] == card["id"]), None)
-    if pos is not None:
-        data["v2_titles"][pos] = card
-    else:
-        data["v2_titles"].append(card)
-    new_tl = Timeline.model_validate(data)
-    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+    with store.timeline_lock(pid, tid):
+        prev = store.load_timeline(pid, tid)
+        data = prev.model_dump()
+        pos = next((i for i, c in enumerate(data["v2_titles"]) if c["id"] == card["id"]), None)
+        if pos is not None:
+            data["v2_titles"][pos] = card
+        else:
+            data["v2_titles"].append(card)
+        new_tl = Timeline.model_validate(data)
+        return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
 
 def tool_add_web_overlay(args: dict) -> dict:
     store = _get_store()
     pid, tid = args["projectId"], args["timelineId"]
-    prev = store.load_timeline(pid, tid)
     ov = WebOverlay.model_validate(args["overlay"]).model_dump()
-    data = prev.model_dump()
-    pos = next((i for i, o in enumerate(data["v2_overlays"]) if o["id"] == ov["id"]), None)
-    if pos is not None:
-        data["v2_overlays"][pos] = ov
-    else:
-        data["v2_overlays"].append(ov)
-    new_tl = Timeline.model_validate(data)
-    return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
+    with store.timeline_lock(pid, tid):
+        prev = store.load_timeline(pid, tid)
+        data = prev.model_dump()
+        pos = next((i for i, o in enumerate(data["v2_overlays"]) if o["id"] == ov["id"]), None)
+        if pos is not None:
+            data["v2_overlays"][pos] = ov
+        else:
+            data["v2_overlays"].append(ov)
+        new_tl = Timeline.model_validate(data)
+        return _text_res(_save_and_summarize(store, pid, tid, new_tl, prev))
 
 
 def tool_inspect_cut_strip(args: dict) -> dict:
@@ -732,25 +773,26 @@ def tool_extract_frame_anchor(args: dict) -> dict:
 def tool_build_interview_cut(args: dict) -> dict:
     store = _get_store()
     pid, tid = args["projectId"], args["timelineId"]
-    prev = store.load_timeline(pid, tid)
     idx = store.load_index(pid)
-    segs = build_interview_segments(
-        idx,
-        selections=args["selections"],
-        fps=prev.fps,
-        j_cut_sec=float(args.get("jCutSec", -0.35)),
-        layout_mode=args.get("layoutMode", "postcard"),
-        scene_name=args.get("sceneName", "Interview"),
-    )
-    data = prev.model_dump()
-    if args.get("append", True):
-        data["v1_segments"].extend(s.model_dump() for s in segs)
-    else:
-        data["v1_segments"] = [s.model_dump() for s in segs]
-    new_tl = Timeline.model_validate(data)
-    res = _save_and_summarize(store, pid, tid, new_tl, prev)
-    res["added_interview_segments"] = [s.id for s in segs]
-    return _text_res(res)
+    with store.timeline_lock(pid, tid):
+        prev = store.load_timeline(pid, tid)
+        segs = build_interview_segments(
+            idx,
+            selections=args["selections"],
+            fps=prev.fps,
+            j_cut_sec=float(args.get("jCutSec", -0.35)),
+            layout_mode=args.get("layoutMode", "postcard"),
+            scene_name=args.get("sceneName", "Interview"),
+        )
+        data = prev.model_dump()
+        if args.get("append", True):
+            data["v1_segments"].extend(s.model_dump() for s in segs)
+        else:
+            data["v1_segments"] = [s.model_dump() for s in segs]
+        new_tl = Timeline.model_validate(data)
+        res = _save_and_summarize(store, pid, tid, new_tl, prev)
+        res["added_interview_segments"] = [s.id for s in segs]
+        return _text_res(res)
 
 
 def tool_track_video_point(args: dict) -> dict:
@@ -942,12 +984,14 @@ def tool_portal_chain(args: dict) -> dict:
 
     if action == "configure":
         cfg = PortalChainConfig.model_validate(args["portalChain"])
-        tl.portal_chain = cfg
-        snap = store.save_timeline(pid, tid, tl, reason="portal_chain configure")
+        with store.timeline_lock(pid, tid):
+            tl = store.load_timeline(pid, tid)
+            tl.portal_chain = cfg
+            snap = store.save_timeline(pid, tid, tl, reason="portal_chain configure")
         return _text_res({
             "ok": True,
             "timelineId": tid,
-            "snapshotId": snap,
+            "snapshotId": str(snap),
             "durationSec": tl.total_duration_sec,
             "nodeCount": len(cfg.nodes),
         })
@@ -1345,6 +1389,7 @@ TOOLS = [
         "type": "object", "required": ["name"], "properties": {
             "name": {"type": "string"}, "projectId": {"type": "string"}, "externalPath": {"type": "string"},
             "description": {"type": "string"}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)}, "aspect": {"type": "string", "enum": ["16:9", "9:16", "4:5"]}, "readOnlyEdits": {"type": "boolean"},
+            "overwrite": {"type": "boolean"},
         }}, tool_create_project),
     ("get_project_state", "Hent projektkonfiguration, antal råklip og alle tidslinjer.", {
         "type": "object", "required": ["projectId"], "properties": {"projectId": {"type": "string"}}}, tool_get_project_state),
@@ -1368,6 +1413,7 @@ TOOLS = [
             "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "name": {"type": "string"},
             "version": {"type": "string"}, "aspect": {"type": "string", "enum": ["16:9", "9:16", "4:5", "1:1"]}, "fps": {"type": "number", "enum": list(ALLOWED_FPS)}, "description": {"type": "string"},
             "audioStartOffsetMs": {"type": "integer"}, "muteMusicOnExport": {"type": "boolean"}, "silentTailMs": {"type": "integer"},
+            "overwrite": {"type": "boolean"},
         }}, tool_create_timeline),
     ("upsert_segment", "Indsæt eller opdatér et V1 VideoSegment med Pydantic-validering og automatisk snapshot.", {
         "type": "object", "required": ["projectId", "timelineId", "segment"], "properties": {

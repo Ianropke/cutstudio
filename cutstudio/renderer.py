@@ -7,9 +7,11 @@ import concurrent.futures
 import glob
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -511,19 +513,28 @@ def probe_media_streams(mp4_path: Path) -> dict:
 
 
 def remux_silent_mp4(src_mp4: Path, dst_mp4: Path) -> dict:
-    """Kopier videostream tabsfrit uden lydspor (-c:v copy -an) og verificér 0 audio streams."""
+    """Kopier videostream tabsfrit uden lydspor (-c:v copy -an), verificér 0 audio streams og erstat atomisk."""
     dst_mp4.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [
-            get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
-            "-i", str(src_mp4), "-c:v", "copy", "-an", "-movflags", "+faststart", str(dst_mp4),
-        ],
-        check=True,
-    )
-    info = probe_media_streams(dst_mp4)
-    if not info.get("exists") or info.get("video_streams", 0) < 1 or info.get("audio_streams", 1) != 0:
-        raise RuntimeError(f"Lydløs eksport-verifikation fejlede for {dst_mp4}: {info}")
-    return info
+    tmp_dst = dst_mp4.parent / f".{dst_mp4.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.mp4"
+    try:
+        subprocess.run(
+            [
+                get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(src_mp4), "-c:v", "copy", "-an", "-movflags", "+faststart", str(tmp_dst),
+            ],
+            check=True,
+        )
+        info = probe_media_streams(tmp_dst)
+        if not info.get("exists") or info.get("video_streams", 0) < 1 or info.get("audio_streams", 1) != 0:
+            raise RuntimeError(f"Lydløs eksport-verifikation fejlede for {dst_mp4}: {info}")
+        os.replace(tmp_dst, dst_mp4)
+        return probe_media_streams(dst_mp4)
+    finally:
+        if tmp_dst.exists():
+            try:
+                tmp_dst.unlink()
+            except OSError:
+                pass
 
 
 def load_title_font(size: int, font_family: str = "futura_bold") -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -1780,23 +1791,32 @@ def render_timeline(
         filter_parts.append(f"{v_cur}format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv[v_out]")
         v_cur = "[v_out]"
 
-        if strip_audio:
-            cmd += [
-                "-filter_complex", ";".join(filter_parts),
-                "-map", v_cur, "-an", "-t", f"{total_dur:.4f}",
-                *_video_encode_args(eff_profile, "8M"),
-                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
-                "-movflags", "+faststart", str(out_mp4),
-            ]
-        else:
-            cmd += [
-                "-filter_complex", ";".join(filter_parts),
-                "-map", v_cur, "-map", "[a_out]", "-t", f"{total_dur:.4f}",
-                *_video_encode_args(eff_profile, "8M"),
-                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(out_mp4),
-            ]
-        subprocess.run(cmd, check=True)
+        tmp_out = out_mp4.parent / f".{out_mp4.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.mp4"
+        try:
+            if strip_audio:
+                cmd += [
+                    "-filter_complex", ";".join(filter_parts),
+                    "-map", v_cur, "-an", "-t", f"{total_dur:.4f}",
+                    *_video_encode_args(eff_profile, "8M"),
+                    "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+                    "-movflags", "+faststart", str(tmp_out),
+                ]
+            else:
+                cmd += [
+                    "-filter_complex", ";".join(filter_parts),
+                    "-map", v_cur, "-map", "[a_out]", "-t", f"{total_dur:.4f}",
+                    *_video_encode_args(eff_profile, "8M"),
+                    "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+                    "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart", str(tmp_out),
+                ]
+            subprocess.run(cmd, check=True)
+            os.replace(tmp_out, out_mp4)
+        finally:
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
 
     silent_path_str: str | None = None
     a_prev: int | None = None
