@@ -228,6 +228,32 @@ def _resolve_cutstudio_overlay_frames(
     fps: float,
 ) -> list[Path]:
     raw_ref = str(ov.get("_resolved_frames_dir") or ov.get("path") or ov.get("file") or "").strip()
+    if not raw_ref and (
+        str(ov.get("type") or "").strip().lower() == "motion_pack"
+        or ov.get("motionPackId")
+        or ov.get("motion_pack")
+    ):
+        from cutstudio.motion_pack import render_motion_pack_sequence
+
+        mp_target = ov.get("motion_pack") or ov.get("motionPackId") or ov.get("packId")
+        mp_dir = work_dir / f"ov_mp2_{idx_ov:02d}"
+        t_start = float(ov.get("t_start", 0.0) or 0.0)
+        t_end = float(ov["t_end"]) if ov.get("t_end") is not None else (t_start + 2.0)
+        dur_ms = max(100.0, (t_end - t_start) * 1000.0)
+        res = render_motion_pack_sequence(
+            mp_target,
+            width=W,
+            height=H,
+            fps=max(1, int(round(fps))),
+            duration_ms=dur_ms,
+            beat_map=ov.get("beat_map") or ov.get("beatMap"),
+            audio_envelopes=ov.get("audio_envelopes") or ov.get("audioEnvelopes"),
+            motion_anchor=ov.get("motion_anchor") or ov.get("motionAnchor"),
+            prefer_chrome=bool(ov.get("preferChrome", False)),
+            out_dir=mp_dir,
+            library_root=ov.get("libraryRoot") or ov.get("library_root"),
+        )
+        return [Path(p) for p in res.get("framePaths", [])]
     if not raw_ref:
         return []
     p = resolve_project_path(project_root, raw_ref)
