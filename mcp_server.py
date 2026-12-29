@@ -32,6 +32,7 @@ from cutstudio.bridge import (
 )
 from cutstudio.cache import SegmentCache
 from cutstudio.exporters import export_fcpxml, export_otio, export_srt
+from cutstudio.headless_history import timeline_history as hh_timeline_history
 from cutstudio.ingest import ingest_directory
 from cutstudio.inspect import (
     extract_frame_anchor,
@@ -1350,6 +1351,29 @@ def tool_assemble_timeline(args: dict) -> dict:
     return tool_build_beat_synced_reel(args)
 
 
+def tool_timeline_history(args: dict) -> dict:
+    store = _get_store()
+    snap_id = args.get("snapshotId") or args.get("historyId")
+    env, sheet = hh_timeline_history(
+        store,
+        str(args.get("projectId") or ""),
+        str(args.get("timelineId") or ""),
+        action=str(args.get("action") or "history"),
+        snapshot_id=(str(snap_id) if snap_id is not None else None),
+        from_snapshot_id=args.get("fromSnapshotId"),
+        to_snapshot_id=args.get("toSnapshotId"),
+        other_timeline_id=args.get("otherTimelineId"),
+        limit=args.get("limit", 20),
+        include_diff_keys=bool(args.get("includeDiffKeys", True)),
+        times_sec=args.get("timesSec"),
+        width=int(args.get("width") or 420),
+        out_path=args.get("outPath"),
+    )
+    if sheet is not None:
+        return _img_res(sheet, json.dumps(env, ensure_ascii=False, indent=2))
+    return _text_res(env)
+
+
 def tool_export_delivery(args: dict) -> dict:
     store = _get_store()
     pid = args["projectId"]
@@ -1681,6 +1705,17 @@ COMPACT_TOOLS = [
             "stripAudio": {"type": "boolean"},
             "interchange": {"type": ["string", "array"]},
         }}, tool_export_delivery),
+    ("timeline_history", "Headless historik, undo, rollback og visual_diff med standard ok/error-envelope.", {
+        "type": "object", "required": ["projectId", "timelineId"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"},
+            "action": {"type": "string", "enum": ["history", "undo", "rollback", "visual_diff"], "default": "history"},
+            "snapshotId": {"type": "string"}, "historyId": {"type": "string"},
+            "fromSnapshotId": {"type": "string"}, "toSnapshotId": {"type": "string"},
+            "otherTimelineId": {"type": "string"}, "limit": {"type": "integer", "default": 20},
+            "includeDiffKeys": {"type": "boolean", "default": True},
+            "timesSec": {"type": "array", "items": {"type": "number"}},
+            "width": {"type": "integer"}, "outPath": {"type": "string"},
+        }}, tool_timeline_history),
 ]
 
 TOOL_MAP = {name: fn for name, _, _, fn in [*FULL_TOOLS, *COMPACT_TOOLS]}
