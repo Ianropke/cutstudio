@@ -45,6 +45,7 @@ from cutstudio.inspect import (
     to_png_bytes,
 )
 from cutstudio.mixed_media import build_freeze_sketch_clip, track_video_point
+from cutstudio.motion_anchor import mcp_motion_anchor as run_mcp_motion_anchor
 from cutstudio.narrative import (
     NarrativePlan,
     compile_narrative_timeline,
@@ -1394,6 +1395,21 @@ def tool_audit_timeline_seams(args: dict) -> dict:
     ))
 
 
+def tool_motion_anchor(args: dict) -> dict:
+    def _resolve_clip_video(project_id: str, clip_id: str) -> Path:
+        store = _get_store()
+        root = store.resolve_project_root(project_id)
+        clip = store.load_index(project_id).by_id().get(clip_id)
+        if clip is None:
+            raise KeyError(f"Ukendt clip_id: '{clip_id}'")
+        return resolve_project_path(root, clip.source_path if clip.source_path else clip.proxy_path)
+
+    env, preview_im = run_mcp_motion_anchor(args, resolve_video_fn=_resolve_clip_video)
+    if preview_im is not None:
+        return _img_res(preview_im, json.dumps(env, ensure_ascii=False, indent=2))
+    return _text_res(env)
+
+
 def tool_optical_title(args: dict) -> dict:
     store = _get_store()
     env, preview_im = mcp_optical_title(
@@ -1712,6 +1728,26 @@ TOOLS = [
             "projectId": {"type": "string"}, "timelineId": {"type": "string"},
             "portalChain": {"type": "object"}, "skipMacroBridges": {"type": "boolean"},
         }}, tool_portal_chain),
+    ("motion_anchor", "Universal MotionAnchor (motion_anchor/1.0): samlet point/planar tracking, Apple Vision person-matte, dybde & light-wrap til live-action okklusion m. 3-frame kontaktark.", {
+        "type": "object", "properties": {
+            "action": {"type": "string", "enum": ["create", "preview", "get", "list", "delete"], "default": "list"},
+            "anchorId": {"type": "string"}, "projectId": {"type": "string"}, "clipId": {"type": "string"},
+            "videoPath": {"type": "string"}, "mode": {"type": "string", "enum": ["point", "planar"], "default": "point"},
+            "xNorm": {"type": "number"}, "yNorm": {"type": "number"},
+            "p1Norm": {"type": "array", "items": {"type": "number"}},
+            "p2Norm": {"type": "array", "items": {"type": "number"}},
+            "occlusionMode": {"type": "string", "enum": ["none", "person_matte", "depth", "person_and_depth"], "default": "person_matte"},
+            "trackFps": {"type": "integer", "default": 12}, "maxFrames": {"type": "integer", "default": 90},
+            "strideFrames": {"type": "integer", "default": 2},
+            "depthPlane": {"type": "number"}, "depthSoftness": {"type": "number"},
+            "featherPx": {"type": "number"}, "invertOcclusion": {"type": "boolean"},
+            "lightWrapEnabled": {"type": "boolean"}, "lightWrapStrength": {"type": "number"},
+            "lightWrapSigmaPx": {"type": "number"}, "matchLighting": {"type": "boolean"},
+            "lightingStrength": {"type": "number"}, "overlayPath": {"type": "string"},
+            "titleText": {"type": "string"}, "outPath": {"type": "string"}, "query": {"type": "string"},
+            "name": {"type": "string"}, "description": {"type": "string"},
+            "resolvePaths": {"type": "boolean"}, "libraryRoot": {"type": "string"},
+        }}, tool_motion_anchor),
 ]
 
 FULL_TOOLS = TOOLS
@@ -1773,6 +1809,7 @@ COMPACT_TOOLS = [
             "windowHalfSec": {"type": "number"}, "generateStrips": {"type": "boolean"},
             "skipMacroBridges": {"type": "boolean"},
         }}, tool_audit_timeline_seams),
+    next(t for t in FULL_TOOLS if t[0] == "motion_anchor"),
     ("optical_title", "Tilføj, ret, slet, list eller preview én frame af V2 Optical Title (16mm) med standard ok/error-envelope.", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"},
