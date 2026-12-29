@@ -275,6 +275,32 @@ def _composite_overlay_layers_on_rgb(
         t_end = float(ov["t_end"]) if ov.get("t_end") is not None else tl_dur
         if t_sec < t_start - 1e-4 or t_sec > t_end + 1e-4:
             continue
+        ma_ref = ov.get("motion_anchor") or ov.get("motionAnchor")
+        if ma_ref:
+            from cutstudio.motion_anchor import composite_anchored_layer, resolve_motion_anchor_ref
+
+            anchor_doc = resolve_motion_anchor_ref(ma_ref, library_root=ov.get("libraryRoot") or ov.get("library_root"))
+            if anchor_doc is not None:
+                ov_fps = float(ov.get("fps") or fps)
+                f_idx = int(round(max(0.0, t_sec - t_start) * ov_fps))
+                f_idx = (f_idx % len(frames)) if bool(ov.get("loop", True)) else min(f_idx, len(frames) - 1)
+                with Image.open(frames[f_idx]) as raw_ov:
+                    sp = raw_ov.convert("RGBA").copy()
+                off_raw = ov.get("offset_xy") or ov.get("offsetXY") or (0.0, 0.0)
+                off_xy = (float(off_raw[0]), float(off_raw[1])) if len(off_raw) == 2 else (0.0, 0.0)
+                tr_op = float(ov.get("opacity", 1.0) if ov.get("opacity") is not None else 1.0)
+                comp_rgb, _ = composite_anchored_layer(
+                    canvas.convert("RGB"),
+                    sp,
+                    anchor_doc,
+                    t_sec + float(ov.get("anchor_t_offset_sec", 0.0) or 0.0),
+                    offset_xy=off_xy,
+                    scale_mult=float(ov.get("scale", 1.0) or 1.0),
+                    rotation_offset_deg=float(ov.get("rotation_deg", 0.0) or 0.0),
+                    opacity=tr_op,
+                )
+                canvas = comp_rgb.convert("RGBA")
+                continue
         tr = _interp_overlay_transform(ov, t_sec, tl_dur, W, H)
         if tr["opacity"] <= 0.005:
             continue
