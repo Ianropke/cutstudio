@@ -100,7 +100,7 @@ def test_segment_cache_hit_miss_and_lru_eviction(tmp_path: Path) -> None:
     assert res2.cache_misses == 0
 
     # Test LRU eviction ved stramt loft
-    cache = SegmentCache(root / ".segment_cache", max_bytes=100)
+    cache = SegmentCache(store.project_cache_dir("cache_film", "segments"), max_bytes=100)
     removed = cache.evict_if_needed()
     assert removed >= 1
 

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from cutstudio.audio_mix import synth_sfx_wav
 from cutstudio.inspect import resolve_project_path
+from cutstudio.project_store import resolve_render_cache_root
 from cutstudio.schema import (
     AudioClip,
     ClipEntry,
@@ -80,6 +81,7 @@ def export_fcpxml(
     index: ClipsIndex,
     project_root: Path,
     out_xml: Path,
+    cache_root: Path | None = None,
 ) -> Path:
     """Eksportér Timeline -> FCPXML 1.10 med fuld opløsningsreferencer, volume-keyframes og markers."""
     errors = validate_timeline_against_index(timeline, index)
@@ -180,7 +182,7 @@ def export_fcpxml(
         for panel in seg.companion_panels:
             register_clip_entry(clips_map[panel.clip_id])
 
-    audio_cache_dir = project_root / ".audio_cache"
+    audio_cache_dir = resolve_render_cache_root(project_root, cache_root) / "audio"
     for aclip in [*timeline.a1_voiceover, *timeline.a2_sfx, *timeline.a3_music]:
         if aclip.source_path.startswith("preset:"):
             pname = aclip.source_path.split(":", 1)[1]
@@ -415,6 +417,7 @@ def export_otio(
     index: ClipsIndex,
     project_root: Path,
     out_otio: Path,
+    cache_root: Path | None = None,
 ) -> Path:
     """Eksportér Timeline -> OpenTimelineIO (.otio) JSON (pure Python, uden C++ afhængigheder)."""
     errors = validate_timeline_against_index(timeline, index)
@@ -503,7 +506,7 @@ def export_otio(
                 })
             if ac.source_path.startswith("preset:"):
                 pname = ac.source_path.split(":", 1)[1]
-                url = (project_root / ".audio_cache" / f"sfx_{pname}.wav").resolve().as_uri()
+                url = (resolve_render_cache_root(project_root, cache_root) / "audio" / f"sfx_{pname}.wav").resolve().as_uri()
             else:
                 url = resolve_project_path(project_root, ac.source_path).resolve().as_uri()
             children.append({

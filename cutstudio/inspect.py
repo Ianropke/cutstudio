@@ -365,8 +365,10 @@ def render_timeline_frame_preview(
     project_root: Path,
     time_sec: float,
     width: int = 420,
+    cache_root: Path | None = None,
 ) -> Image.Image:
     """Hurtig frame-preview af tidslinje (V1 layout/crop + V2 titelkort + V2 web overlays) til visuel diff."""
+    from cutstudio.project_store import resolve_render_cache_root
     from cutstudio.renderer import render_title_card_png
     from cutstudio.web_overlay import render_web_overlay_frame
 
@@ -440,7 +442,7 @@ def render_timeline_frame_preview(
                     t_ms=(t - ov.start_sec) * 1000.0,
                     duration_ms=ov.duration_sec * 1000.0,
                     props=ov.props,
-                    cache_dir=project_root / ".overlay_cache",
+                    cache_dir=resolve_render_cache_root(project_root, cache_root) / "overlays",
                     base_dirs=[project_root],
                     aspect=timeline.aspect_ratio,
                     require_non_empty=False,
@@ -504,6 +506,7 @@ def render_timeline_visual_diff(
     width: int = 420,
     from_label: str = "BEFORE",
     to_label: str = "AFTER",
+    cache_root: Path | None = None,
 ) -> tuple[Image.Image, dict]:
     """Render 3-kolonne multimodal visuel diff (`BEFORE | AFTER | DIFF x4`) mellem to tidslinjer."""
     if times_sec:
@@ -525,8 +528,8 @@ def render_timeline_visual_diff(
     rows = []
     frame_metrics = []
     for t in pts:
-        im_a = render_timeline_frame_preview(tl_a, index, project_root, t, width=width)
-        im_b = render_timeline_frame_preview(tl_b, index, project_root, t, width=width)
+        im_a = render_timeline_frame_preview(tl_a, index, project_root, t, width=width, cache_root=cache_root)
+        im_b = render_timeline_frame_preview(tl_b, index, project_root, t, width=width, cache_root=cache_root)
         im_d, m = _compute_diff_panel(im_a, im_b)
         m["time_sec"] = round(t, 3)
         frame_metrics.append(m)

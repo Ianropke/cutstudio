@@ -167,7 +167,7 @@ def tool_get_project_state(args: dict) -> dict:
         "root": str(root),
         "indexed_clips": len(idx.clips),
         "timelines": tls,
-        "segment_cache": SegmentCache(root / ".segment_cache").stats(),
+        "segment_cache": SegmentCache(store.project_cache_dir(pid, "segments")).stats(),
         "studio_library": StudioLibrary().status(cutstudio_workspace=store.workspace_root),
     })
 
@@ -460,7 +460,7 @@ def tool_resolve_song_guide(args: dict) -> dict:
     store = _get_store()
     pid = args["projectId"]
     root = store.resolve_project_root(pid)
-    cache_dir = root / ".audio_cache" / "guides"
+    cache_dir = store.project_cache_dir(pid, "audio") / "guides"
     local_dirs = [root / "raw", Path.home() / "Music"]
     out_bm: Path | None = None
     if args.get("outBeatMapPath"):
@@ -512,7 +512,7 @@ def tool_analyze_music_track(args: dict) -> dict:
     if song_query and not audio_path_arg:
         resolved = resolve_song_guide(
             str(song_query),
-            cache_dir=root / ".audio_cache" / "guides",
+            cache_dir=store.project_cache_dir(pid, "audio") / "guides",
             local_search_dirs=[root / "raw", Path.home() / "Music"],
             scout_sections=True,
             prefer_full_track=bool(args.get("preferFullTrack", True)),
@@ -850,6 +850,7 @@ def tool_validate_timeline_qa(args: dict) -> dict:
         timeline_id=tid,
         sibling_timeline=sibling,
         safe_zone_profile=str(args.get("safeZoneProfile") or "universal_ig_2026"),
+        cache_root=store.project_cache_root(pid),
     )
     return _text_res(rep.model_dump())
 
@@ -926,6 +927,7 @@ def tool_undo_or_diff_timeline(args: dict) -> dict:
             width=int(args.get("width") or 420),
             from_label=lbl_a,
             to_label=lbl_b,
+            cache_root=store.project_cache_root(pid),
         )
         if args.get("outPath"):
             out_p = Path(args["outPath"])
@@ -970,6 +972,7 @@ def tool_render_timeline(args: dict) -> dict:
         dual_export=bool(args.get("dualExport", False)),
         silent_out_mp4=silent_p,
         render_profile=normalize_render_profile(args.get("renderProfile")),
+        cache_root=store.project_cache_root(pid),
     )
     return _text_res(res.model_dump())
 
@@ -1030,12 +1033,12 @@ def tool_export_interchange(args: dict) -> dict:
     if fmt in ("fcpxml", "both", "all"):
         xml_p = safe_subpath(root, "exports", f"{slugify(tid)}.fcpxml")
         store.assert_writable(pid, xml_p, is_edit=False)
-        export_fcpxml(tl, idx, root, xml_p)
+        export_fcpxml(tl, idx, root, xml_p, cache_root=store.project_cache_root(pid))
         written["fcpxml"] = str(xml_p)
     if fmt in ("otio", "both", "all"):
         otio_p = safe_subpath(root, "exports", f"{slugify(tid)}.otio")
         store.assert_writable(pid, otio_p, is_edit=False)
-        export_otio(tl, idx, root, otio_p)
+        export_otio(tl, idx, root, otio_p, cache_root=store.project_cache_root(pid))
         written["otio"] = str(otio_p)
     if fmt in ("srt", "all"):
         srt_p = safe_subpath(root, "exports", f"{slugify(tid)}.srt")
@@ -1097,12 +1100,20 @@ def tool_studio_library(args: dict) -> dict:
         pid = args.get("projectId")
         if not pid:
             raise ValueError("prune_cache i CutStudio kræver projectId.")
-        root = store.resolve_project_root(pid)
+        croot = store.project_cache_root(pid)
         max_ov_mb = max(1, int(args.get("maxOverlayCacheMb") or os.environ.get("CUTSTUDIO_OVERLAY_CACHE_MAX_MB", "512")))
+        max_opt_mb = max(1, int(args.get("maxOpticalCacheMb") or os.environ.get("CUTSTUDIO_OPTICAL_CACHE_MAX_MB", "1024")))
         max_hist_mb = max(1, int(args.get("maxHistoryMb") or 128))
-        ev_ov = evict_lru_dir_cache(root / ".overlay_cache", max_ov_mb * 1024 * 1024)
+        ev_ov = evict_lru_dir_cache(croot / "overlays", max_ov_mb * 1024 * 1024)
+        ev_opt = evict_lru_dir_cache(croot / "optical_titles", max_opt_mb * 1024 * 1024)
         ev_hist = store.prune_timeline_history(pid, max_bytes=max_hist_mb * 1024 * 1024)
-        return _text_res({"ok": True, "projectId": pid, "overlayCache": {"maxOverlayCacheMb": max_ov_mb, **ev_ov}, "timelineHistory": ev_hist})
+        return _text_res({
+            "ok": True,
+            "projectId": pid,
+            "overlayCache": {"maxOverlayCacheMb": max_ov_mb, **ev_ov},
+            "opticalTitleCache": {"maxOpticalCacheMb": max_opt_mb, **ev_opt},
+            "timelineHistory": ev_hist,
+        })
     if action == "resolve":
         return _text_res(lib.resolve_ref(args["uri"]))
     raise ValueError(f"Ukendt studio_library action: '{action}'")

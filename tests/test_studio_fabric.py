@@ -137,7 +137,7 @@ def test_cap3_bridge_span_copy_speed_cache_invalidation_and_undo(tmp_path: Path,
     assert r1.cache_hits == 0 and r1.cache_misses == 2
     old_k1 = compute_segment_cache_key(seg1, idx.by_id()["shot_a"], tl, idx.by_id(), proj, False)
     old_k2 = compute_segment_cache_key(seg2, idx.by_id()["shot_b"], tl, idx.by_id(), proj, False)
-    cache = SegmentCache(proj / ".segment_cache")
+    cache = SegmentCache(store.project_cache_dir("bproj", "segments"))
     assert cache.get(old_k1) is not None and cache.get(old_k2) is not None
 
     # Export BridgeSpan from seg_1

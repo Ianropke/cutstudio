@@ -23,6 +23,7 @@ from cutstudio.cache import SegmentCache, compute_segment_cache_key
 from cutstudio.direction import normalize_render_profile, resolve_render_target
 from cutstudio.inspect import resolve_project_path
 from cutstudio.media_bin import get_ffmpeg_bin, get_ffprobe_bin, h264_encode_args, has_filter
+from cutstudio.project_store import resolve_render_cache_root
 from cutstudio.schema import (
     ClipEntry,
     ClipsIndex,
@@ -1367,6 +1368,7 @@ def render_timeline(
     dual_export: bool = False,
     silent_out_mp4: Path | None = None,
     render_profile: str = "master",
+    cache_root: Path | None = None,
 ) -> RenderResult:
     """Render tidslinje til 24/25/30 fps (eller 15 fps proxy) H.264 MP4 med content-addressed segment-cache."""
     t_start = time.monotonic()
@@ -1390,7 +1392,8 @@ def render_timeline(
     look_filter = build_look_filter(timeline, project_root, proxy_fast=(eff_profile == "proxy"))
     can_stab = has_filter("vidstabdetect") and has_filter("vidstabtransform")
 
-    cache = SegmentCache(project_root / ".segment_cache") if use_cache else None
+    croot = resolve_render_cache_root(project_root, cache_root)
+    cache = SegmentCache(croot / "segments") if use_cache else None
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     n_segs = len(timeline.portal_chain.nodes) if (has_portal_chain and timeline.portal_chain) else len(layout)
 
@@ -1530,7 +1533,7 @@ def render_timeline(
             and bool(duck_cfg.get("enabled", True))
             and not any(m.volume_keyframes for m in timeline.a3_music)
         )
-        audio_cache_dir = project_root / ".audio_cache"
+        audio_cache_dir = croot / "audio"
         extra_groups = [
             ("vo", timeline.a1_voiceover, 0.0, "vo"),
             ("sfx", timeline.a2_sfx, 0.0, "sfx"),
@@ -1601,7 +1604,7 @@ def render_timeline(
                 height=eff_h,
                 proxy_fast=(eff_profile == "proxy"),
                 copy_audio=False,
-                cache_dir=project_root / ".optical_title_cache",
+                cache_dir=croot / "optical_titles",
                 video_crf=14 if eff_profile == "master" else 20,
                 progress_cb=progress_cb,
             )
@@ -1674,7 +1677,7 @@ def render_timeline(
                 fps=ov_fps,
                 duration_ms=ov.duration_sec * 1000.0,
                 props=ov.props,
-                cache_dir=project_root / ".overlay_cache",
+                cache_dir=croot / "overlays",
                 base_dirs=[project_root],
                 aspect=timeline.aspect_ratio,
                 require_non_empty=ov.require_non_empty,

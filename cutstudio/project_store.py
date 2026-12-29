@@ -144,6 +144,20 @@ def safe_subpath(base: Path, *parts: str) -> Path:
     return target
 
 
+def resolve_render_cache_root(project_root: Path, cache_root: Path | None = None) -> Path:
+    """Returnér isoleret render-cache-rod under workspace_root/.thumb_cache/<project_slug>/."""
+    if cache_root is not None:
+        return Path(cache_root).resolve()
+    p_abs = project_root.resolve()
+    slug = slugify(p_abs.name)
+    if p_abs.parent.name == "projects":
+        return p_abs.parent.parent / ".thumb_cache" / slug
+    env_ws = os.environ.get("CUTSTUDIO_WORKSPACE")
+    if env_ws:
+        return Path(env_ws).resolve() / ".thumb_cache" / slug
+    return p_abs.parent / ".thumb_cache" / slug
+
+
 class ProjectStore:
     """Styrer lokale projekter i workspace/projects/ samt eksterne projekter via projects.json."""
 
@@ -248,6 +262,12 @@ class ProjectStore:
         root = self.resolve_project_root(project_id)
         tid = slugify(timeline_id)
         return acquire_file_lock(safe_subpath(root / "edits" / ".locks", f"{tid}.lock"))
+
+    def project_cache_root(self, project_id: str) -> Path:
+        return self.workspace_root / ".thumb_cache" / slugify(project_id)
+
+    def project_cache_dir(self, project_id: str, kind: str) -> Path:
+        return safe_subpath(self.project_cache_root(project_id), slugify(kind))
 
     def create_project(
         self,

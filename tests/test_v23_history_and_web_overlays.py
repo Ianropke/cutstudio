@@ -185,7 +185,7 @@ def test_goal2_shared_overlay_post_lut_bt709_cache_and_qa(tmp_path: Path, monkey
     # Cache hit on second sequence call (zero Chrome launch)
     seq_hit = render_web_overlay_sequence(
         "studio://overlay_template/editorial_callout",
-        544, 680, 25, 400.0, props=ov_props, cache_dir=proj / ".overlay_cache", aspect="4:5",
+        544, 680, 25, 400.0, props=ov_props, cache_dir=store.project_cache_dir("ovfilm", "overlays"), aspect="4:5",
     )
     assert seq_hit["cacheHit"] is True
 

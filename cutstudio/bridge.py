@@ -179,7 +179,7 @@ def _prepare_bridge_segment_import(
     shutil.copy2(render_src, tmp_copy)
     os.replace(tmp_copy, dest_abs)
 
-    cache = SegmentCache(root / ".segment_cache")
+    cache = SegmentCache(store.project_cache_dir(pid, "segments"))
     invalidated_keys: list[str] = []
     if clip is not None:
         for u_orig in (False, True):

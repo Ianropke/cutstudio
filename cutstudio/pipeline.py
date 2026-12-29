@@ -146,7 +146,7 @@ def run_pipeline(
     if not done("render"):
         store.assert_writable(pid, out_mp4, is_edit=False)
         rr = render_timeline(store.load_timeline(pid, tid), store.load_index(pid), root, out_mp4,
-                             use_cache=True, workers=workers)
+                             use_cache=True, workers=workers, cache_root=store.project_cache_root(pid))
         mark("render", "done", out_mp4=str(out_mp4), cache_hits=rr.cache_hits, cache_misses=rr.cache_misses)
 
     # 7. critic (valgfri, rapporterende; køres også hvis den tidligere var skipped)
@@ -173,9 +173,9 @@ def run_pipeline(
         idx = store.load_index(pid)
         outs: dict[str, str] = {}
         if "fcpxml" in export_formats:
-            outs["fcpxml"] = str(export_fcpxml(tl, idx, root, safe_subpath(root, "exports", f"{tid}.fcpxml")))
+            outs["fcpxml"] = str(export_fcpxml(tl, idx, root, safe_subpath(root, "exports", f"{tid}.fcpxml"), cache_root=store.project_cache_root(pid)))
         if "otio" in export_formats:
-            outs["otio"] = str(export_otio(tl, idx, root, safe_subpath(root, "exports", f"{tid}.otio")))
+            outs["otio"] = str(export_otio(tl, idx, root, safe_subpath(root, "exports", f"{tid}.otio"), cache_root=store.project_cache_root(pid)))
         mark("export", "done", **outs)
 
     return finish("done")

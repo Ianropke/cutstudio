@@ -726,7 +726,7 @@ def build_beat_synced_timeline(
             tl = tl.model_copy(update={"v2_overlays": extra_ov})
     store.save_timeline(pid, tid, tl)
     idx_final = store.load_index(pid)
-    qa = validate_timeline_qa(tl, idx_final, root, timeline_id=tid, check_music_silence=False)
+    qa = validate_timeline_qa(tl, idx_final, root, timeline_id=tid, check_music_silence=False, cache_root=store.project_cache_root(pid))
     layout = tl.computed_v1_layout()
 
     return {
@@ -792,6 +792,7 @@ def export_dual_reel(
         dual_export=bool(dual_export),
         silent_out_mp4=silent_mp4,
         render_profile=eff_profile,
+        cache_root=store.project_cache_root(pid),
     )
     if beat_map and beat_map.get("instagram_sync_guide"):
         res.instagram_sync_guide = beat_map["instagram_sync_guide"]
