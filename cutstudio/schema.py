@@ -542,6 +542,9 @@ class Timeline(BaseModel):
     visual_glue: dict[str, Any] | None = None
     ducking_config: dict[str, Any] | None = None
     portal_chain: PortalChainConfig | None = None
+    speech_chain_enabled: bool = False
+    room_tone_path: str | None = None
+    room_tone_gain_db: float = Field(default=-34.0, ge=-60.0, le=-6.0)
 
     @field_validator("fps")
     @classmethod

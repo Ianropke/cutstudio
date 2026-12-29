@@ -18,7 +18,7 @@ from typing import Any, Callable
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from cutstudio.audio_mix import sidechain_compress_params, synth_sfx_wav
+from cutstudio.audio_mix import build_speech_filter_chain, sidechain_compress_params, synth_room_tone_wav, synth_sfx_wav
 from cutstudio.cache import SegmentCache, compute_segment_cache_key
 from cutstudio.direction import normalize_render_profile, resolve_render_target
 from cutstudio.ingest import build_hdr_to_sdr_filter
@@ -1642,7 +1642,14 @@ def render_timeline(
                 if a_src_dur > 0.03:
                     a_tl_start = max(0.0, float(item["timeline_start"]) + (a_src_in - seg.in_sec) / seg.speed)
                     wav_out = tmp / f"a2_src_{idx_i:03d}.wav"
-                    af_parts = [*build_atempo_chain(seg.speed), "aresample=48000"]
+                    af_parts = [*build_atempo_chain(seg.speed)]
+                    if getattr(timeline, "speech_chain_enabled", False) and has_filter("highpass") and has_filter("equalizer"):
+                        af_parts.append(build_speech_filter_chain(
+                            target_lufs=float(timeline.target_lufs or -16.0),
+                            denoise=has_filter("afftdn"),
+                            include_loudnorm=False,
+                        ))
+                    af_parts.append("aresample=48000")
                     subprocess.run(
                         [
                             get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
@@ -1716,7 +1723,14 @@ def render_timeline(
                 cmd = [get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{eff_in:.4f}"]
                 if aclip.out_sec is not None or (prefix == "music" and music_cutoff is not None):
                     cmd += ["-t", f"{max(0.05, a_dur_sec):.4f}"]
-                cmd += ["-i", str(src_p), "-vn", "-ac", "2", "-ar", "48000", str(wav_out)]
+                cmd += ["-i", str(src_p), "-vn"]
+                if prefix == "vo" and getattr(timeline, "speech_chain_enabled", False) and has_filter("highpass") and has_filter("equalizer"):
+                    cmd += ["-af", build_speech_filter_chain(
+                        target_lufs=float(timeline.target_lufs or -16.0),
+                        denoise=has_filter("afftdn"),
+                        include_loudnorm=False,
+                    )]
+                cmd += ["-ac", "2", "-ar", "48000", str(wav_out)]
                 subprocess.run(cmd, check=True)
                 audio_tracks.append(
                     (
@@ -1730,6 +1744,17 @@ def render_timeline(
                         role_tag,
                     )
                 )
+
+        # Room tone bed when speech_chain_enabled or explicit room_tone_path supplied
+        rt_path_raw = getattr(timeline, "room_tone_path", None)
+        if rt_path_raw or getattr(timeline, "speech_chain_enabled", False):
+            if rt_path_raw:
+                rt_src = resolve_project_path(project_root, rt_path_raw)
+            else:
+                rt_src, _ = synth_room_tone_wav(audio_cache_dir / "room_tone_bed.wav", max(1.0, total_dur), level_db=-42.0)
+            if rt_src.is_file():
+                rt_gain = float(getattr(timeline, "room_tone_gain_db", -34.0))
+                audio_tracks.append((rt_src, 0.0, rt_gain, 0.25, 0.25, max(0.5, total_dur), None, "sfx"))
 
         # 2b. Valgfri V2 filmiske 16mm Optical Titles (dybde-okklusion, optical flow-lock, per-glyph korn-erosion)
         if getattr(timeline, "v2_optical_titles", None):

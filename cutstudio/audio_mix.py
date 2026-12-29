@@ -161,3 +161,86 @@ def generate_auto_duck_keyframes(
             kfs.append(VolumeKeyframe(time_sec=e_q, gain_db=round(g, 2)))
         kfs.append(VolumeKeyframe(time_sec=post, gain_db=0.0))
     return kfs
+
+
+def build_speech_filter_chain(
+    *,
+    target_lufs: float = -16.0,
+    highpass_hz: int = 80,
+    denoise: bool = True,
+    presence_db: float = 2.5,
+    include_loudnorm: bool = True,
+) -> str:
+    """Return calibrated FFmpeg voice/dialogue filter chain (highpass, afftdn, EQ, compressor, loudnorm)."""
+    parts = [f"highpass=f={max(20, int(highpass_hz))}"]
+    if denoise:
+        parts.append("afftdn=nf=-25")
+    parts.extend([
+        "equalizer=f=280:t=q:w=1.2:g=-2.0",
+        f"equalizer=f=3200:t=q:w=1.0:g={float(presence_db):.1f}",
+        "acompressor=threshold=-20dB:ratio=3:attack=10:release=120:makeup=2dB",
+    ])
+    if include_loudnorm:
+        parts.append(f"loudnorm=I={float(target_lufs):.1f}:TP=-1.5:LRA=11")
+    return ",".join(parts)
+
+
+def synth_room_tone_wav(
+    out_path: Path,
+    duration_sec: float,
+    *,
+    level_db: float = -42.0,
+    sample_rate: int = 48000,
+) -> tuple[Path, dict[str, Any]]:
+    """Synthesize subtle natural room-tone bed WAV (explicitly tagged `isFallback: True`)."""
+    dur = max(0.2, float(duration_sec))
+    n = int(sample_rate * dur)
+    rng = np.random.default_rng(707)
+    white = rng.normal(0.0, 1.0, n).astype(np.float32)
+    # Warm low-pass pink-ish smoothing via moving average
+    kernel = np.ones(48, dtype=np.float32) / 48.0
+    bed = np.convolve(white, kernel, mode="same")
+    peak = float(np.max(np.abs(bed))) or 1.0
+    amp = 10.0 ** (float(level_db) / 20.0)
+    sig = (bed / peak) * amp
+    pcm = np.clip(sig * 32767.0, -32767, 32767).astype("<i2")
+    stereo = np.column_stack([pcm, pcm]).tobytes()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(out_path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(stereo)
+    return out_path, {"isFallback": True, "backend": "synthetic_room_tone", "level_db": float(level_db), "duration_sec": round(dur, 3)}
+
+
+def apply_jl_cuts(
+    timeline: Timeline,
+    *,
+    default_j_sec: float = 0.35,
+    default_l_sec: float = 0.25,
+    segment_ids: list[str] | None = None,
+    clip_durations: dict[str, float] | None = None,
+) -> tuple[Timeline, list[str]]:
+    """Apply FPS-quantized J/L-cut audio offsets safely without exceeding source clip bounds."""
+    targets = set(segment_ids) if segment_ids else None
+    updated: list[str] = []
+    data = timeline.model_dump()
+    fps = float(timeline.fps or 25.0)
+    for seg in data["v1_segments"]:
+        sid = seg["id"]
+        if targets is not None and sid not in targets:
+            continue
+        if not seg.get("use_source_audio", True):
+            continue
+        in_s = float(seg["in_sec"])
+        out_s = float(seg["out_sec"])
+        j_off = -min(max(0.0, float(default_j_sec)), in_s)
+        l_cap = float(default_l_sec)
+        if clip_durations and seg.get("clip_id") in clip_durations:
+            l_cap = min(l_cap, max(0.0, float(clip_durations[seg["clip_id"]]) - out_s))
+        l_off = max(0.0, l_cap)
+        seg["audio_in_offset"] = quantize_to_fps(j_off, fps)
+        seg["audio_out_offset"] = quantize_to_fps(l_off, fps)
+        updated.append(sid)
+    return Timeline.model_validate(data), updated
