@@ -33,6 +33,7 @@ from cutstudio.bridge import (
 from cutstudio.cache import SegmentCache
 from cutstudio.exporters import export_fcpxml, export_otio, export_srt
 from cutstudio.headless_history import timeline_history as hh_timeline_history
+from cutstudio.headless_optical_titles import mcp_optical_title
 from cutstudio.ingest import ingest_directory
 from cutstudio.inspect import (
     extract_frame_anchor,
@@ -1390,6 +1391,25 @@ def tool_audit_timeline_seams(args: dict) -> dict:
     ))
 
 
+def tool_optical_title(args: dict) -> dict:
+    store = _get_store()
+    env, preview_im = mcp_optical_title(
+        store,
+        str(args.get("projectId") or ""),
+        str(args.get("timelineId") or ""),
+        action=str(args.get("action") or "list"),
+        title_id=(str(args["titleId"]) if args.get("titleId") is not None else None),
+        title=args.get("title"),
+        time_sec=args.get("timeSec"),
+        width=args.get("width"),
+        out_path=args.get("outPath"),
+        proxy_fast=bool(args.get("proxyFast", False)),
+    )
+    if preview_im is not None:
+        return _img_res(preview_im, json.dumps(env, ensure_ascii=False, indent=2))
+    return _text_res(env)
+
+
 def tool_export_delivery(args: dict) -> dict:
     store = _get_store()
     pid = args["projectId"]
@@ -1740,6 +1760,14 @@ COMPACT_TOOLS = [
             "windowHalfSec": {"type": "number"}, "generateStrips": {"type": "boolean"},
             "skipMacroBridges": {"type": "boolean"},
         }}, tool_audit_timeline_seams),
+    ("optical_title", "Tilføj, ret, slet, list eller preview én frame af V2 Optical Title (16mm) med standard ok/error-envelope.", {
+        "type": "object", "required": ["projectId", "timelineId"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"},
+            "action": {"type": "string", "enum": ["list", "add", "edit", "delete", "preview"], "default": "list"},
+            "titleId": {"type": "string"}, "title": {"type": "object"},
+            "timeSec": {"type": "number"}, "width": {"type": "integer"},
+            "outPath": {"type": "string"}, "proxyFast": {"type": "boolean"},
+        }}, tool_optical_title),
 ]
 
 TOOL_MAP = {name: fn for name, _, _, fn in [*FULL_TOOLS, *COMPACT_TOOLS]}

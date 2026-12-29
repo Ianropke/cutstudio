@@ -60,20 +60,21 @@ def test_cutstudio_compact_vs_full_profile_and_schema_size(tmp_path: Path) -> No
         "export_delivery",
         "timeline_history",
         "audit_timeline_seams",
+        "optical_title",
     }
     base_msgs = [
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
     ]
 
-    # 1) Unset STUDIO_MCP_PROFILE -> defaults to compact (5 tools)
+    # 1) Unset STUDIO_MCP_PROFILE -> defaults to compact (6 tools)
     r_unset = _rpc(base_msgs, tmp_path, profile=None)
     assert r_unset[0]["result"]["serverInfo"]["version"] == "2.8.0"
     tools_compact = r_unset[1]["result"]["tools"]
     assert {t["name"] for t in tools_compact} == expected_compact
-    assert len(tools_compact) == 5
+    assert len(tools_compact) == 6
 
-    # 2) Unrecognized STUDIO_MCP_PROFILE -> falls back to compact (5 tools)
+    # 2) Unrecognized STUDIO_MCP_PROFILE -> falls back to compact (6 tools)
     r_bogus = _rpc(base_msgs, tmp_path, profile="bogus")
     assert {t["name"] for t in r_bogus[1]["result"]["tools"]} == expected_compact
 
