@@ -65,9 +65,22 @@ def compute_segment_cache_key(
             p_hdr = False
         panel_fps.append({"panel": p.model_dump(), "fp": p_fp, "is_hdr": p_hdr})
 
+    overlay_fps: list[dict] = []
+    for ov in (getattr(seg, "overlay_layers", None) or []):
+        ov_d = dict(ov) if isinstance(ov, dict) else (ov.model_dump() if hasattr(ov, "model_dump") else {"raw": str(ov)})
+        raw_p = ov_d.get("path") or ov_d.get("file") or ""
+        ov_fp = None
+        if isinstance(raw_p, str) and raw_p and not raw_p.startswith("studio://"):
+            cand = Path(raw_p)
+            if not cand.is_absolute():
+                cand = project_root / cand
+            if cand.exists():
+                ov_fp = _file_fingerprint(cand)
+        overlay_fps.append({"ov": ov_d, "fp": ov_fp})
+
     eff_prof = normalize_render_profile(render_profile)
     payload = {
-        "schema": "cutstudio_seg_v7_master_hdr",
+        "schema": "cutstudio_seg_v8_overlays",
         "render_profile": eff_prof,
         "use_originals": bool(use_originals),
         "is_hdr": bool(clip.is_hdr),
@@ -106,6 +119,7 @@ def compute_segment_cache_key(
             "video_override_offset_sec": seg.video_override_offset_sec,
             "video_override_is_timeline_speed": seg.video_override_is_timeline_speed,
             "panels": panel_fps,
+            "overlay_layers": overlay_fps,
         },
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")

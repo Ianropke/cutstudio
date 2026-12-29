@@ -81,10 +81,12 @@ def build_hdr_to_sdr_filter(scale_expr: str = "") -> str:
             "zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
             "zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
         )
-    return (
-        f"{prefix}format=gbrpf32le,tonemap=hable:desat=0,"
-        "colorspace=all=bt709:iall=bt2020:fast=1,format=yuv420p"
-    )
+    if has_filter("tonemap"):
+        return (
+            f"{prefix}format=gbrpf32le,tonemap=hable:desat=0,"
+            "colorspace=all=bt709:iall=bt2020:fast=1,format=yuv420p"
+        )
+    return f"{prefix}format=yuv420p"
 
 
 def choose_proxy_fps(avg_fps: float) -> float:
@@ -413,8 +415,10 @@ def ingest_directory(
                 labels = format_best_moments_labels(bm)
                 if labels:
                     analysis.best_moments = labels
-            except Exception:
-                pass
+            except Exception as exc:
+                import logging
+
+                logging.getLogger(__name__).warning("best_moments scoring skipped for %s: %s", clip_id, exc)
 
         entries.append(
             ClipEntry(
@@ -444,6 +448,8 @@ def ingest_directory(
             from cutstudio.story_memory import index_project_story_memory
 
             index_project_story_memory(output_index.parent.parent, idx, run_whisper=False, run_vision=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            import logging
+
+            logging.getLogger(__name__).warning("story_memory indexing skipped: %s", exc)
     return idx

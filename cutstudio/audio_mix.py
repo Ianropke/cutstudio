@@ -205,12 +205,17 @@ def synth_room_tone_wav(
     sig = (bed / peak) * amp
     pcm = np.clip(sig * 32767.0, -32767, 32767).astype("<i2")
     stereo = np.column_stack([pcm, pcm]).tobytes()
+    import os
+    import threading
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with wave.open(str(out_path), "wb") as wf:
+    tmp_p = out_path.with_name(f"{out_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with wave.open(str(tmp_p), "wb") as wf:
         wf.setnchannels(2)
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
         wf.writeframes(stereo)
+    os.replace(tmp_p, out_path)
     return out_path, {"isFallback": True, "backend": "synthetic_room_tone", "level_db": float(level_db), "duration_sec": round(dur, 3)}
 
 

@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from cutstudio.mcp_envelope import StudioToolError, err_envelope, ok_envelope
-from cutstudio.media_bin import get_ffmpeg_bin, get_ffprobe_bin
+from cutstudio.media_bin import get_ffmpeg_bin, get_ffprobe_bin, h264_encode_args
 from cutstudio.multicam_sync import sync_multicam_clips
 
 COLOR_MATCH_SCHEMA_VERSION = "color_match/1.0"
@@ -127,6 +127,24 @@ def _probe_fps(mp4: Path) -> float:
     return 25.0
 
 
+def _probe_video_dims(path: Path) -> tuple[int, int]:
+    import json
+
+    res = subprocess.run(
+        [
+            get_ffprobe_bin(), "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height", "-of", "json", str(path),
+        ],
+        capture_output=True, text=True, timeout=15,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        raise StudioToolError("INVALID_MEDIA", f"Kunne ikke læse video-dimensioner i '{path}'")
+    streams = json.loads(res.stdout).get("streams") or []
+    if not streams:
+        raise StudioToolError("INVALID_MEDIA", f"Ingen videostream i '{path}'")
+    return int(streams[0].get("width") or 0), int(streams[0].get("height") or 0)
+
+
 def match_clip_to_reference(
     target_mp4: str | Path,
     reference_mp4: str | Path,
@@ -137,16 +155,19 @@ def match_clip_to_reference(
     target_fps: float | None = None,
     preview_png: str | Path | None = None,
 ) -> tuple[dict[str, Any], Image.Image]:
-    """Match target video color/grain/FPS to reference clip via CIE LAB Reinhard transfer."""
+    """Stream-match target video color/grain/FPS to reference clip via CIE LAB Reinhard transfer (preserves audio, zero PNG explosion)."""
     tgt_p = Path(target_mp4).resolve()
     ref_p = Path(reference_mp4).resolve()
     out_p = Path(out_mp4).resolve()
     fps = float(target_fps or _probe_fps(ref_p) or 25.0)
+    w, h = _probe_video_dims(tgt_p)
+    if w < 2 or h < 2:
+        raise StudioToolError("INVALID_MEDIA", f"Ugyldige video-dimensioner i '{tgt_p}': {w}x{h}")
+    ew = w - (w % 2)
+    eh = h - (h % 2)
 
     with tempfile.TemporaryDirectory(prefix="color_match_") as td:
-        td_p = Path(td)
-        # Sample reference first frame
-        ref_png = td_p / "ref.png"
+        ref_png = Path(td) / "ref.png"
         subprocess.run(
             [get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error", "-i", str(ref_p), "-frames:v", "1", "-pix_fmt", "rgb24", str(ref_png)],
             check=True, timeout=30,
@@ -155,26 +176,41 @@ def match_clip_to_reference(
         ref_stats = compute_lab_stats(ref_rgb)
         ref_grain = estimate_film_grain_sigma(ref_rgb)
 
-        # Decode target frames
-        frames_dir = td_p / "frames"
-        frames_dir.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            [get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error", "-i", str(tgt_p), "-pix_fmt", "rgb24", str(frames_dir / "f_%05d.png")],
-            check=True, timeout=60,
-        )
-        frame_files = sorted(frames_dir.glob("f_*.png"))
-        if not frame_files:
-            raise StudioToolError("INVALID_MEDIA", f"Ingen frames i '{tgt_p}'")
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    frame_bytes = ew * eh * 3
+    dec_vf = f"crop={ew}:{eh}:0:0" if (ew != w or eh != h) else ""
+    dec_cmd = [get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error", "-i", str(tgt_p)]
+    if dec_vf:
+        dec_cmd += ["-vf", dec_vf]
+    dec_cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]
 
-        first_before = np.asarray(Image.open(frame_files[0]).convert("RGB"), dtype=np.uint8)
-        stats_before = compute_lab_stats(first_before)
-        rng = np.random.default_rng(101)
-        out_frames_dir = td_p / "out_frames"
-        out_frames_dir.mkdir(parents=True, exist_ok=True)
-        first_after: np.ndarray | None = None
+    enc_cmd = [
+        get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{ew}x{eh}", "-r", f"{fps:.4f}", "-i", "pipe:0",
+        "-i", str(tgt_p),
+        "-map", "0:v:0", "-map", "1:a?",
+        *h264_encode_args("8M", crf=18, preset="veryfast"),
+        "-c:a", "aac", "-b:a", "192k", "-shortest",
+        "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+        "-movflags", "+faststart",
+        str(out_p),
+    ]
 
-        for i, fp in enumerate(frame_files):
-            rgb = np.asarray(Image.open(fp).convert("RGB"), dtype=np.uint8)
+    rng = np.random.default_rng(101)
+    first_before: np.ndarray | None = None
+    first_after: np.ndarray | None = None
+    n_frames = 0
+    dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert dec.stdout is not None and enc.stdin is not None
+    try:
+        while True:
+            buf = dec.stdout.read(frame_bytes)
+            if len(buf) < frame_bytes:
+                break
+            rgb = np.frombuffer(buf, dtype=np.uint8).reshape((eh, ew, 3)).copy()
+            if first_before is None:
+                first_before = rgb
             matched = apply_lab_color_transfer(rgb, ref_stats, strength=strength)
             if match_grain and ref_grain > 0.25:
                 cur_g = estimate_film_grain_sigma(matched)
@@ -184,23 +220,27 @@ def match_clip_to_reference(
                     matched = np.clip(matched.astype(np.float32) + noise, 0.0, 255.0).astype(np.uint8)
             if first_after is None:
                 first_after = matched
-            Image.fromarray(matched).save(out_frames_dir / f"f_{i:05d}.png")
+            enc.stdin.write(matched.tobytes())
+            n_frames += 1
+    finally:
+        if dec.stdout:
+            dec.stdout.close()
+        if enc.stdin:
+            enc.stdin.close()
+        dec_err = dec.stderr.read().decode("utf-8", errors="replace") if dec.stderr else ""
+        enc_err = enc.stderr.read().decode("utf-8", errors="replace") if enc.stderr else ""
+        dec_rc = dec.wait(timeout=90)
+        enc_rc = enc.wait(timeout=120)
 
-        assert first_after is not None
-        stats_after = compute_lab_stats(first_after)
+    if dec_rc != 0:
+        raise StudioToolError("INVALID_MEDIA", f"Frame-dekodning fejlede for '{tgt_p}': {dec_err}")
+    if enc_rc != 0:
+        raise StudioToolError("PROCESS_SPAWN_FAILED", f"Color-match encoding fejlede: {enc_err}")
+    if n_frames == 0 or first_before is None or first_after is None:
+        raise StudioToolError("INVALID_MEDIA", f"Ingen frames i '{tgt_p}'")
 
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            [
-                get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
-                "-framerate", f"{fps:.4f}",
-                "-i", str(out_frames_dir / "f_%05d.png"),
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "18",
-                "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
-                str(out_p),
-            ],
-            check=True, timeout=90,
-        )
+    stats_before = compute_lab_stats(first_before)
+    stats_after = compute_lab_stats(first_after)
 
     # Before / After split preview PNG
     h, w, _ = first_before.shape

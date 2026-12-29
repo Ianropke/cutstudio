@@ -496,6 +496,8 @@ def index_project_story_memory(
     }
     _atomic_write_json(out_path, doc)
 
+    lib_sync_errors: list[dict[str, str]] = []
+    lib_synced_count = 0
     if sync_studio_library:
         lib = StudioLibrary()
         for pid, pmeta in persons.items():
@@ -503,12 +505,19 @@ def index_project_story_memory(
                 try:
                     lib.upsert(
                         "character",
-                        slugify_id(pmeta["name"]),
-                        name=pmeta["name"],
-                        notes=f"StoryMemory alias for {pid} ({pmeta.get('role', '')})".strip(),
+                        {
+                            "id": slugify_id(pmeta["name"]),
+                            "name": pmeta["name"],
+                            "notes": f"StoryMemory alias for {pid} ({pmeta.get('role', '')})".strip(),
+                        },
                     )
-                except Exception:
-                    pass
+                    lib_synced_count += 1
+                except Exception as exc:
+                    lib_sync_errors.append({"person_id": pid, "name": str(pmeta["name"]), "error": f"{type(exc).__name__}: {exc}"})
+    doc["studio_library_synced"] = lib_synced_count
+    if lib_sync_errors:
+        doc["studio_library_sync_errors"] = lib_sync_errors
+    _atomic_write_json(out_path, doc)
 
     return doc
 

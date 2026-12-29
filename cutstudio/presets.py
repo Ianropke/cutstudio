@@ -233,7 +233,9 @@ def clone_aspect_variant(
 
                             rf, _ = compute_face_tracked_reframe(mp, target_aspect)
                             seg["crop"] = rf["crop_box"]
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            import logging
+
+                            logging.getLogger(__name__).warning("auto_reframe skipped for %s: %s", seg.get("clip_id"), exc)
 
     return Timeline.model_validate(data)
