@@ -135,8 +135,8 @@ def test_cap3_bridge_span_copy_speed_cache_invalidation_and_undo(tmp_path: Path,
     out1 = proj / "exports" / "pass1.mp4"
     r1 = render_timeline(tl, idx, proj, out1, use_cache=True, workers=1)
     assert r1.cache_hits == 0 and r1.cache_misses == 2
-    old_k1 = compute_segment_cache_key(seg1, idx.by_id()["shot_a"], tl, idx.by_id(), proj, False)
-    old_k2 = compute_segment_cache_key(seg2, idx.by_id()["shot_b"], tl, idx.by_id(), proj, False)
+    old_k1 = compute_segment_cache_key(seg1, idx.by_id()["shot_a"], tl, idx.by_id(), proj, True)
+    old_k2 = compute_segment_cache_key(seg2, idx.by_id()["shot_b"], tl, idx.by_id(), proj, True)
     cache = SegmentCache(store.project_cache_dir("bproj", "segments"))
     assert cache.get(old_k1) is not None and cache.get(old_k2) is not None
 

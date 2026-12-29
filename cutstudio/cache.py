@@ -54,13 +54,23 @@ def compute_segment_cache_key(
     panel_fps = []
     for p in seg.companion_panels:
         pc = clips_map.get(p.clip_id)
-        p_fp = _file_fingerprint(resolve_project_path(project_root, pc.source_path)) if pc else p.clip_id
-        panel_fps.append({"panel": p.model_dump(), "fp": p_fp})
+        if pc:
+            p_src = resolve_project_path(project_root, pc.source_path)
+            p_px = resolve_project_path(project_root, pc.proxy_path) if pc.proxy_path else None
+            p_active = p_src if (use_originals or p.crop or not p_px or not p_px.exists()) else p_px
+            p_fp = _file_fingerprint(p_active)
+            p_hdr = bool(pc.is_hdr)
+        else:
+            p_fp = p.clip_id
+            p_hdr = False
+        panel_fps.append({"panel": p.model_dump(), "fp": p_fp, "is_hdr": p_hdr})
 
     eff_prof = normalize_render_profile(render_profile)
     payload = {
-        "schema": "cutstudio_seg_v6_profile",
+        "schema": "cutstudio_seg_v7_master_hdr",
         "render_profile": eff_prof,
+        "use_originals": bool(use_originals),
+        "is_hdr": bool(clip.is_hdr),
         "media_fp": media_fp,
         "lut_fp": lut_fp,
         "w": int(eff_w or timeline.width),

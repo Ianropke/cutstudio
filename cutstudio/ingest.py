@@ -72,18 +72,30 @@ def extract_rotation(vstream: dict) -> int:
     return 0
 
 
-def build_hdr_to_sdr_filter(scale_expr: str) -> str:
+def build_hdr_to_sdr_filter(scale_expr: str = "") -> str:
+    prefix = f"{scale_expr}," if scale_expr else ""
     if has_filter("zscale") and has_filter("tonemap"):
         return (
-            f"{scale_expr},"
+            f"{prefix}"
             "zscale=t=linear:npl=100,format=gbrpf32le,"
             "zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
             "zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
         )
     return (
-        f"{scale_expr},format=gbrpf32le,tonemap=hable:desat=0,"
+        f"{prefix}format=gbrpf32le,tonemap=hable:desat=0,"
         "colorspace=all=bt709:iall=bt2020:fast=1,format=yuv420p"
     )
+
+
+def choose_proxy_fps(avg_fps: float) -> float:
+    """Vælg kanonisk proxy-FPS uden at snappe 23.976/24 fps kilder op til 25 fps."""
+    if avg_fps >= 48.0:
+        return 60.0
+    if avg_fps >= 27.5:
+        return 30.0
+    if avg_fps <= 24.5:
+        return 24.0
+    return 25.0
 
 
 def build_proxy(
@@ -366,7 +378,7 @@ def ingest_directory(
         color_transfer = vstream.get("color_transfer")
         color_primaries = vstream.get("color_primaries")
         is_hdr = (color_transfer in {"arib-std-b67", "smpte2084"}) or (color_primaries == "bt2020")
-        proxy_fps = 60.0 if avg_fps >= 48.0 else (30.0 if avg_fps >= 28.0 else 25.0)
+        proxy_fps = choose_proxy_fps(avg_fps)
 
         proxy_path = proxy_dir / f"{clip_id}.mp4"
         build_proxy(path, proxy_path, is_hdr=is_hdr, target_fps=proxy_fps, force=force_proxy)

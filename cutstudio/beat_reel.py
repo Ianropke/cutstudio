@@ -756,12 +756,15 @@ def export_dual_reel(
     out_dir: Path | None = None,
     preview_name: str = "preview_med_lyd.mp4",
     silent_name: str = "instagram_lydloes.mp4",
-    use_originals: bool = True,
+    use_originals: bool | None = None,
     use_cache: bool = True,
     workers: int = 2,
     beat_map: dict[str, Any] | None = None,
     render_profile: str = "master",
     dual_export: bool = True,
+    fps: float | None = None,
+    match_source_fps: bool = False,
+    uhd_4k: bool = False,
 ) -> dict[str, Any]:
     """Eksportér preview_med_lyd.mp4 (+ valgfri instagram_lydloes.mp4 via -c:v copy -an når dual_export=True)."""
     eff_profile = normalize_render_profile(render_profile)
@@ -793,6 +796,9 @@ def export_dual_reel(
         silent_out_mp4=silent_mp4,
         render_profile=eff_profile,
         cache_root=store.project_cache_root(pid),
+        fps=fps,
+        match_source_fps=match_source_fps,
+        uhd_4k=uhd_4k,
     )
     if beat_map and beat_map.get("instagram_sync_guide"):
         res.instagram_sync_guide = beat_map["instagram_sync_guide"]

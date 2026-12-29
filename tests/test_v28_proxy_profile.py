@@ -43,7 +43,7 @@ def test_schema_defaults_and_allowed_fps() -> None:
 
 
 def test_cache_key_isolation_cutstudio_seg_v6_profile(tmp_path: Path) -> None:
-    assert "cutstudio_seg_v6_profile" in inspect.getsource(cache_mod.compute_segment_cache_key)
+    assert "cutstudio_seg_v7_master_hdr" in inspect.getsource(cache_mod.compute_segment_cache_key)
 
     vid = make_synthetic_video(tmp_path / "c1.mp4", width=540, height=960, fps=30, duration_sec=1.2)
     clip = ClipEntry(

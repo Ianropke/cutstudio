@@ -964,7 +964,7 @@ def tool_render_timeline(args: dict) -> dict:
     store.assert_writable(pid, out_p, is_edit=False)
     res = render_timeline(
         tl, idx, root, out_p,
-        use_originals=bool(args.get("useOriginals", False)),
+        use_originals=(bool(args["useOriginals"]) if args.get("useOriginals") is not None else None),
         use_cache=bool(args.get("useCache", True)),
         workers=int(args.get("workers", 2)),
         target_lufs=(float(args["targetLufs"]) if args.get("targetLufs") is not None else None),
@@ -976,6 +976,9 @@ def tool_render_timeline(args: dict) -> dict:
         silent_out_mp4=silent_p,
         render_profile=normalize_render_profile(args.get("renderProfile")),
         cache_root=store.project_cache_root(pid),
+        fps=(float(args["fps"]) if args.get("fps") is not None else None),
+        match_source_fps=bool(args.get("matchSourceFps", False)),
+        uhd_4k=bool(args.get("uhd4k", False)),
     )
     return _text_res(res.model_dump())
 
@@ -1433,12 +1436,15 @@ def tool_export_delivery(args: dict) -> dict:
             out_dir=out_d,
             preview_name=str(args.get("previewName") or "preview_med_lyd.mp4"),
             silent_name=str(args.get("silentName") or "instagram_lydloes.mp4"),
-            use_originals=bool(args.get("useOriginals", True)),
+            use_originals=(bool(args["useOriginals"]) if args.get("useOriginals") is not None else None),
             use_cache=bool(args.get("useCache", True)),
             workers=int(args.get("workers", 2)),
             beat_map=args.get("beatMap"),
             render_profile=eff_profile,
             dual_export=True,
+            fps=(float(args["fps"]) if args.get("fps") is not None else None),
+            match_source_fps=bool(args.get("matchSourceFps", False)),
+            uhd_4k=bool(args.get("uhd4k", False)),
         )
         payload = exp
 
@@ -1634,6 +1640,10 @@ TOOLS = [
     ("render_timeline", "Render tidslinje til 24/25/30 fps H.264 MP4 med content-addressed segment-cache og parallel eksekvering.", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"}, "useOriginals": {"type": "boolean"},
+            "renderProfile": {"type": "string", "enum": ["proxy", "master"], "default": "master"},
+            "fps": {"type": "number", "enum": list(ALLOWED_FPS)},
+            "matchSourceFps": {"type": "boolean"},
+            "uhd4k": {"type": "boolean"},
             "useCache": {"type": "boolean"}, "workers": {"type": "integer"}, "targetLufs": {"type": "number"},
             "muteMusicOnExport": {"type": "boolean"}, "audioStartOffsetMs": {"type": "integer"},
             "silentTailMs": {"type": "integer"}, "stripAudio": {"type": "boolean"},
@@ -1732,6 +1742,9 @@ COMPACT_TOOLS = [
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
             "projectId": {"type": "string"}, "timelineId": {"type": "string"},
             "renderProfile": {"type": "string", "enum": ["proxy", "master"], "default": "master"},
+            "fps": {"type": "number", "enum": list(ALLOWED_FPS)},
+            "matchSourceFps": {"type": "boolean"},
+            "uhd4k": {"type": "boolean"},
             "dualExport": {"type": "boolean", "default": True},
             "outDir": {"type": "string"}, "outPath": {"type": "string"}, "silentOutPath": {"type": "string"},
             "previewName": {"type": "string"}, "silentName": {"type": "string"},
