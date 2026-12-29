@@ -299,6 +299,7 @@ def ingest_directory(
     force_proxy: bool = False,
     whisper_model: str = "mlx-community/whisper-large-v3-turbo",
     gemini_model: str = "gemini-2.5-flash",
+    update_story_memory: bool = False,
 ) -> ClipsIndex:
     load_dotenv_if_present()
     input_dir = input_dir.resolve()
@@ -423,4 +424,11 @@ def ingest_directory(
     idx = ClipsIndex(generated_at=dt.datetime.now(dt.timezone.utc).isoformat(), clips=final_clips)
     output_index.parent.mkdir(parents=True, exist_ok=True)
     output_index.write_text(idx.model_dump_json(indent=2), encoding="utf-8")
+    if update_story_memory:
+        try:
+            from cutstudio.story_memory import index_project_story_memory
+
+            index_project_story_memory(output_index.parent.parent, idx, run_whisper=False, run_vision=True)
+        except Exception:
+            pass
     return idx
