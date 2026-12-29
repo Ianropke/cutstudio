@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import uuid
 from pathlib import Path
 
 from cutstudio.direction import normalize_render_profile
@@ -131,9 +132,16 @@ class SegmentCache:
 
     def put(self, key: str, rendered_file: Path) -> Path:
         dst = self.path_for(key)
-        tmp = self.cache_dir / f"{key}.mp4.tmp"
-        shutil.copy2(rendered_file, tmp)
-        os.replace(tmp, dst)
+        tmp = self.cache_dir / f".{key}.{os.getpid()}.{uuid.uuid4().hex[:8]}.mp4.tmp"
+        try:
+            shutil.copy2(rendered_file, tmp)
+            os.replace(tmp, dst)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
         self.evict_if_needed()
         return dst
 

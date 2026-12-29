@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import datetime as dt
 import hashlib
 import json
 import os
 import re
+import tempfile
+import threading
 from pathlib import Path
+from typing import Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from cutstudio.schema import (
     ClipsIndex,
@@ -21,6 +30,77 @@ DEFAULT_MAX_TIMELINE_SNAPSHOTS = 50
 DEFAULT_MAX_HISTORY_BYTES = 128 * 1024 * 1024
 
 SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.RLock] = {}
+_THREAD_FLOCKS = threading.local()
+
+
+def _get_path_rlock(key: str) -> threading.RLock:
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def acquire_file_lock(lock_path: Path) -> Iterator[None]:
+    """Re-entrant in-process (threading.RLock) + cross-process (fcntl.flock) exclusive lock."""
+    resolved = lock_path.resolve()
+    key = str(resolved)
+    rlock = _get_path_rlock(key)
+    with rlock:
+        held: dict[str, tuple[int, int | None]] = getattr(_THREAD_FLOCKS, "held", None)  # type: ignore[assignment]
+        if held is None:
+            held = {}
+            _THREAD_FLOCKS.held = held
+        count, fd = held.get(key, (0, None))
+        if count == 0:
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+            new_fd: int | None = None
+            try:
+                new_fd = os.open(str(resolved), os.O_CREAT | os.O_RDWR, 0o644)
+                if fcntl is not None:
+                    fcntl.flock(new_fd, fcntl.LOCK_EX)
+                held[key] = (1, new_fd)
+            except Exception:
+                if new_fd is not None:
+                    try:
+                        os.close(new_fd)
+                    except OSError:
+                        pass
+                raise
+        else:
+            held[key] = (count + 1, fd)
+        try:
+            yield
+        finally:
+            cur_count, cur_fd = held[key]
+            if cur_count <= 1:
+                del held[key]
+                if cur_fd is not None:
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(cur_fd, fcntl.LOCK_UN)
+                    finally:
+                        try:
+                            os.close(cur_fd)
+                        except OSError:
+                            pass
+            else:
+                held[key] = (cur_count - 1, cur_fd)
+
+
+def next_split_segment_id(base_id: str, existing_ids: set[str]) -> str:
+    """Generér unikt segment-ID ved split (f.eks. s1 -> s1_b -> s1_b2 -> s1_b3)."""
+    candidate = f"{base_id}_b"
+    if candidate not in existing_ids:
+        return candidate
+    idx = 2
+    while f"{base_id}_b{idx}" in existing_ids:
+        idx += 1
+    return f"{base_id}_b{idx}"
 
 
 def slugify(raw: str) -> str:
@@ -32,9 +112,28 @@ def slugify(raw: str) -> str:
 
 def atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=f".{os.getpid()}.tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def safe_subpath(base: Path, *parts: str) -> Path:
@@ -138,6 +237,18 @@ class ProjectStore:
         reg = self._load_registry()
         return self._load_config_from_root(root, default_id=pid, override=reg.get(pid))
 
+    def registry_lock(self):
+        return acquire_file_lock(self.workspace_root / ".locks" / "registry.lock")
+
+    def project_lock(self, project_id: str):
+        pid = slugify(project_id)
+        return acquire_file_lock(self.workspace_root / ".locks" / f"project_{pid}.lock")
+
+    def timeline_lock(self, project_id: str, timeline_id: str):
+        root = self.resolve_project_root(project_id)
+        tid = slugify(timeline_id)
+        return acquire_file_lock(safe_subpath(root / "edits" / ".locks", f"{tid}.lock"))
+
     def create_project(
         self,
         name: str,
@@ -145,24 +256,36 @@ class ProjectStore:
         description: str = "",
         default_fps: float = 25.0,
         default_aspect: str = "16:9",
+        overwrite: bool = False,
     ) -> ProjectConfig:
         pid = slugify(project_id or name)
-        root = safe_subpath(self.projects_dir, pid)
-        for sub in ("raw", "proxies", "processed", "index", "edits", "exports"):
-            (root / sub).mkdir(parents=True, exist_ok=True)
-        cfg = ProjectConfig(
-            id=pid,
-            name=name,
-            description=description,
-            default_fps=default_fps,
-            default_aspect=default_aspect,  # type: ignore[arg-type]
-        )
-        atomic_write_text(root / "project.json", cfg.model_dump_json(indent=2))
-        idx_file = root / "index" / "clips_index.json"
-        if not idx_file.exists():
-            empty_idx = ClipsIndex(generated_at=dt.datetime.now(dt.timezone.utc).isoformat(), clips=[])
-            atomic_write_text(idx_file, empty_idx.model_dump_json(indent=2))
-        return cfg
+        with self.project_lock(pid):
+            root = safe_subpath(self.projects_dir, pid)
+            cfg_file = root / "project.json"
+            if cfg_file.exists():
+                if not overwrite:
+                    raise FileExistsError(
+                        f"Projektet '{pid}' findes allerede ({cfg_file}). Brug overwrite=true for at overskrive (gemmer snapshot)."
+                    )
+                hist_dir = root / ".project_history"
+                hist_dir.mkdir(parents=True, exist_ok=True)
+                ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+                atomic_write_text(hist_dir / f"project_{ts}.json", cfg_file.read_text(encoding="utf-8"))
+            for sub in ("raw", "proxies", "processed", "index", "edits", "exports"):
+                (root / sub).mkdir(parents=True, exist_ok=True)
+            cfg = ProjectConfig(
+                id=pid,
+                name=name,
+                description=description,
+                default_fps=default_fps,
+                default_aspect=default_aspect,  # type: ignore[arg-type]
+            )
+            atomic_write_text(cfg_file, cfg.model_dump_json(indent=2))
+            idx_file = root / "index" / "clips_index.json"
+            if not idx_file.exists():
+                empty_idx = ClipsIndex(generated_at=dt.datetime.now(dt.timezone.utc).isoformat(), clips=[])
+                atomic_write_text(idx_file, empty_idx.model_dump_json(indent=2))
+            return cfg
 
     def register_external_project(
         self,
@@ -171,19 +294,33 @@ class ProjectStore:
         name: str | None = None,
         description: str = "",
         read_only_edits: bool = False,
+        overwrite: bool = False,
     ) -> ProjectConfig:
         pid = slugify(project_id)
         resolved = root_path.resolve()
         if not resolved.exists() or not resolved.is_dir():
             raise FileNotFoundError(f"Projektmappe findes ikke: {resolved}")
-        reg = self._load_registry()
-        reg[pid] = {
-            "root": str(resolved),
-            "name": name or pid.replace("_", " ").title(),
-            "description": description,
-            "read_only_edits": bool(read_only_edits),
-        }
-        self._save_registry(reg)
+        with self.registry_lock():
+            reg = self._load_registry()
+            if pid in reg and not overwrite:
+                raise FileExistsError(
+                    f"Eksternt projekt '{pid}' er allerede registreret. Brug overwrite=true for at opdatere registreringen."
+                )
+            if pid in reg and overwrite:
+                hist_dir = self.workspace_root / ".project_history"
+                hist_dir.mkdir(parents=True, exist_ok=True)
+                ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+                atomic_write_text(
+                    hist_dir / f"registry_{pid}_{ts}.json",
+                    json.dumps(reg[pid], ensure_ascii=False, indent=2),
+                )
+            reg[pid] = {
+                "root": str(resolved),
+                "name": name or pid.replace("_", " ").title(),
+                "description": description,
+                "read_only_edits": bool(read_only_edits),
+            }
+            self._save_registry(reg)
         return self.get_config(pid)
 
     def assert_writable(self, project_id: str, target_path: Path, is_edit: bool = True) -> None:
@@ -351,12 +488,13 @@ class ProjectStore:
         snapshot: bool = True,
         reason: str = "edit",
     ) -> Path:
-        p = self.timeline_path(project_id, timeline_id)
-        self.assert_writable(project_id, p, is_edit=True)
-        if snapshot and p.exists():
-            self._record_timeline_snapshot(project_id, timeline_id, p.read_text(encoding="utf-8"), reason=reason)
-        atomic_write_text(p, timeline.model_dump_json(indent=2))
-        return p
+        with self.timeline_lock(project_id, timeline_id):
+            p = self.timeline_path(project_id, timeline_id)
+            self.assert_writable(project_id, p, is_edit=True)
+            if snapshot and p.exists():
+                self._record_timeline_snapshot(project_id, timeline_id, p.read_text(encoding="utf-8"), reason=reason)
+            atomic_write_text(p, timeline.model_dump_json(indent=2))
+            return p
 
     def list_timeline_history(self, project_id: str, timeline_id: str, limit: int = 20) -> list[dict]:
         hist_dir = self._history_dir(project_id, timeline_id)
@@ -412,29 +550,30 @@ class ProjectStore:
     ) -> dict:
         """Non-destructive reversible rollback: records current timeline as `pre_rollback` before restoring."""
         tid = slugify(timeline_id)
-        p = self.timeline_path(project_id, tid)
-        self.assert_writable(project_id, p, is_edit=True)
-        current_raw = p.read_text(encoding="utf-8") if p.exists() else None
-        target_id = self.resolve_snapshot_id(project_id, tid, snapshot_id=snapshot_id, current_raw=current_raw)
-        restored = self.load_timeline_snapshot(project_id, tid, target_id)
+        with self.timeline_lock(project_id, tid):
+            p = self.timeline_path(project_id, tid)
+            self.assert_writable(project_id, p, is_edit=True)
+            current_raw = p.read_text(encoding="utf-8") if p.exists() else None
+            target_id = self.resolve_snapshot_id(project_id, tid, snapshot_id=snapshot_id, current_raw=current_raw)
+            restored = self.load_timeline_snapshot(project_id, tid, target_id)
 
-        pre_meta = None
-        if current_raw is not None:
-            pre_meta = self._record_timeline_snapshot(
-                project_id,
-                tid,
-                current_raw,
-                reason="pre_rollback",
-                rolled_back_from=target_id,
-            )
-        atomic_write_text(p, restored.model_dump_json(indent=2))
-        hist_dir = self._history_dir(project_id, tid)
-        return {
-            "restored": restored,
-            "restored_snapshot_id": target_id,
-            "pre_rollback_snapshot_id": pre_meta["snapshot_id"] if pre_meta else None,
-            "history_count": len(self._read_history_index(hist_dir)),
-        }
+            pre_meta = None
+            if current_raw is not None:
+                pre_meta = self._record_timeline_snapshot(
+                    project_id,
+                    tid,
+                    current_raw,
+                    reason="pre_rollback",
+                    rolled_back_from=target_id,
+                )
+            atomic_write_text(p, restored.model_dump_json(indent=2))
+            hist_dir = self._history_dir(project_id, tid)
+            return {
+                "restored": restored,
+                "restored_snapshot_id": target_id,
+                "pre_rollback_snapshot_id": pre_meta["snapshot_id"] if pre_meta else None,
+                "history_count": len(self._read_history_index(hist_dir)),
+            }
 
     def undo_timeline(self, project_id: str, timeline_id: str, snapshot_id: str | None = None) -> Timeline:
         """Backwards-compatible non-destructive undo wrapper (never unlinks snapshot history)."""
