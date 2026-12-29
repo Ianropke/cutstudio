@@ -290,6 +290,7 @@ def _composite_overlay_layers_on_rgb(
     W: int,
     H: int,
     fps: float,
+    anchor_cache: dict[tuple[str, str], dict[str, Any] | None] | None = None,
 ) -> bytes:
     if not ov_items:
         return base_rgb_bytes
@@ -305,7 +306,14 @@ def _composite_overlay_layers_on_rgb(
         if ma_ref:
             from cutstudio.motion_anchor import composite_anchored_layer, resolve_motion_anchor_ref
 
-            anchor_doc = resolve_motion_anchor_ref(ma_ref, library_root=ov.get("libraryRoot") or ov.get("library_root"))
+            lib_arg = ov.get("libraryRoot") or ov.get("library_root")
+            cache_k = (str(ma_ref), str(lib_arg or ""))
+            if anchor_cache is not None and cache_k in anchor_cache:
+                anchor_doc = anchor_cache[cache_k]
+            else:
+                anchor_doc = resolve_motion_anchor_ref(ma_ref, library_root=lib_arg)
+                if anchor_cache is not None:
+                    anchor_cache[cache_k] = anchor_doc
             if anchor_doc is not None:
                 ov_fps = float(ov.get("fps") or fps)
                 f_idx = int(round(max(0.0, t_sec - t_start) * ov_fps))
@@ -413,6 +421,7 @@ def _render_subpixel_zoom_pipe(
     last_raw: bytes | None = None
     held_raw: bytes | None = None
     stutter_bufs: dict[int, list[bytes]] = {}
+    anchor_cache: dict[tuple[str, str], dict[str, Any] | None] = {}
     try:
         for i in range(n_frames):
             buf = dec.stdout.read(frame_bytes)
@@ -460,7 +469,7 @@ def _render_subpixel_zoom_pipe(
             # Composite hybrid overlay_layers BEFORE echo/look_filter so visual_glue unifies all layers
             if ov_items:
                 out_buf = _composite_overlay_layers_on_rgb(
-                    out_buf, ov_items, i / max(1.0, fps), tl_dur, width, height, fps
+                    out_buf, ov_items, i / max(1.0, fps), tl_dur, width, height, fps, anchor_cache=anchor_cache
                 )
 
             # Optional temporal frame-echo / step-printing blend over bounded ring buffer
@@ -1751,7 +1760,9 @@ def render_timeline(
             if rt_path_raw:
                 rt_src = resolve_project_path(project_root, rt_path_raw)
             else:
-                rt_src, _ = synth_room_tone_wav(audio_cache_dir / "room_tone_bed.wav", max(1.0, total_dur), level_db=-42.0)
+                rt_dur = max(1.0, total_dur)
+                rt_key = f"room_tone_bed_{int(round(rt_dur * 10))}.wav"
+                rt_src, _ = synth_room_tone_wav(audio_cache_dir / rt_key, rt_dur, level_db=-42.0)
             if rt_src.is_file():
                 rt_gain = float(getattr(timeline, "room_tone_gain_db", -34.0))
                 audio_tracks.append((rt_src, 0.0, rt_gain, 0.25, 0.25, max(0.5, total_dur), None, "sfx"))
@@ -1903,7 +1914,15 @@ def render_timeline(
                     other_labels.append(lbl)
                 input_idx += 1
 
-            eff_lufs = target_lufs if target_lufs is not None else timeline.target_lufs
+            eff_lufs = (
+                target_lufs
+                if target_lufs is not None
+                else (
+                    timeline.target_lufs
+                    if timeline.target_lufs is not None
+                    else (-16.0 if getattr(timeline, "speech_chain_enabled", False) else None)
+                )
+            )
             use_loudnorm = eff_lufs is not None and has_filter("loudnorm")
             if sc_duck_active and mus_labels and sc_trig_labels:
                 sc_p = sidechain_compress_params(
