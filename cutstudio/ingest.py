@@ -400,6 +400,21 @@ def ingest_directory(
             cuts = detect_shot_cuts(proxy_path)
             if cuts:
                 analysis.best_moments = [f"shot_cut@{t:.2f}s" for t in cuts]
+        if not analysis.best_moments and duration_sec >= 0.5:
+            try:
+                from cutstudio.best_moments import format_best_moments_labels, score_best_moments
+
+                bm = score_best_moments(
+                    proxy_path,
+                    audio_peaks_sec=[p.time_sec for p in peaks],
+                    max_moments=4,
+                    enable_vision=True,
+                )
+                labels = format_best_moments_labels(bm)
+                if labels:
+                    analysis.best_moments = labels
+            except Exception:
+                pass
 
         entries.append(
             ClipEntry(
