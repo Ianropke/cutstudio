@@ -1913,6 +1913,7 @@ def render_timeline(
             mix_labels = [f"[{base_a_idx}:a]"]
             mus_labels: list[str] = []
             sc_trig_labels: list[str] = []
+            sc_key_labels: list[str] = []
             other_labels: list[str] = [f"[{base_a_idx}:a]"]
 
             for a_idx, (wav_p, start_sec, gain_db, fade_in, fade_out, dur_sec, kf_filter, role_tag) in enumerate(audio_tracks):
@@ -1934,6 +1935,12 @@ def render_timeline(
                     mus_labels.append(lbl)
                 elif role_tag in ("vo", "ambient"):
                     sc_trig_labels.append(lbl)
+                    input_idx += 1
+                    # Independent demuxer input for sidechaincompress key (avoids FFmpeg 8.0 asplit diamond deadlock)
+                    cmd += ["-i", str(wav_p)]
+                    key_lbl = f"[a_sc_key_{a_idx}]"
+                    filter_parts.append(f"[{input_idx}:a]{','.join(chain)}{key_lbl}")
+                    sc_key_labels.append(key_lbl)
                 else:
                     other_labels.append(lbl)
                 input_idx += 1
@@ -1972,16 +1979,28 @@ def render_timeline(
                     filter_parts.append(
                         f"{sc_trig_labels[0]}aformat=sample_rates=48000:channel_layouts=stereo,"
                         f"aresample=48000:async=1:first_pts=0,asetpts=PTS-STARTPTS,"
-                        f"apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f},asetpts=PTS-STARTPTS[sc_raw]"
+                        f"apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f},asetpts=PTS-STARTPTS[sc_mix]"
                     )
                 else:
                     filter_parts.append(
                         f"{''.join(sc_trig_labels)}amix=inputs={len(sc_trig_labels)}:duration=longest:dropout_transition=0:normalize=0,"
                         f"aformat=sample_rates=48000:channel_layouts=stereo,"
                         f"aresample=48000:async=1:first_pts=0,asetpts=PTS-STARTPTS,"
-                        f"apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f},asetpts=PTS-STARTPTS[sc_raw]"
+                        f"apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f},asetpts=PTS-STARTPTS[sc_mix]"
                     )
-                filter_parts.append("[sc_raw]asplit=2[sc_key][sc_mix]")
+                if len(sc_key_labels) == 1:
+                    filter_parts.append(
+                        f"{sc_key_labels[0]}aformat=sample_rates=48000:channel_layouts=stereo,"
+                        f"aresample=48000:async=1:first_pts=0,asetpts=PTS-STARTPTS,"
+                        f"apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f},asetpts=PTS-STARTPTS[sc_key]"
+                    )
+                else:
+                    filter_parts.append(
+                        f"{''.join(sc_key_labels)}amix=inputs={len(sc_key_labels)}:duration=longest:dropout_transition=0:normalize=0,"
+                        f"aformat=sample_rates=48000:channel_layouts=stereo,"
+                        f"aresample=48000:async=1:first_pts=0,asetpts=PTS-STARTPTS,"
+                        f"apad=whole_dur={total_dur:.4f},atrim=end={total_dur:.4f},asetpts=PTS-STARTPTS[sc_key]"
+                    )
                 filter_parts.append(
                     f"[mus][sc_key]sidechaincompress=threshold={sc_p['threshold']:.6f}:ratio={sc_p['ratio']:.3f}"
                     f":attack={sc_p['attack']:.2f}:release={sc_p['release']:.2f}:knee={sc_p['knee']:.3f}:detection={sc_p['detection']}[mus_ducked]"
