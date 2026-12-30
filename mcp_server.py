@@ -1916,7 +1916,7 @@ TOOLS = [
             "durationMs": {"type": "number", "default": 2000},
             "beatMap": {"type": "object"}, "audioEnvelopes": {"type": "object"},
             "motionAnchor": {"type": ["string", "object"]},
-            "preferChrome": {"type": "boolean", "default": False},
+            "preferChrome": {"type": "boolean", "default": True},
             "outDir": {"type": "string"}, "query": {"type": "string"}, "libraryRoot": {"type": "string"},
         }}, tool_motion_pack),
     ("story_memory", "StoryMemory (story_memory/1.0): indeksér klip, person-klynger, søg og byg historie-skitse m. kontaktark.", {
