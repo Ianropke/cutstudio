@@ -1546,7 +1546,15 @@ def tool_flow_bridge(args: dict) -> dict:
 
 
 def tool_design_critic(args: dict) -> dict:
-    return _run_guarded_tool(run_mcp_design_critic, args, cache_subdir="design_critic")
+    a = dict(args or {})
+    if a.get("projectId") and a.get("timelineId") and not a.get("targetSpec"):
+        store = _get_store()
+        try:
+            tl = store.load_timeline(str(a["projectId"]), str(a["timelineId"]))
+            a["targetSpec"] = tl.model_dump()
+        except Exception as exc:
+            return _text_res(err_envelope("TARGET_NOT_FOUND", f"Kunne ikke loade tidslinje: {exc}"))
+    return _run_guarded_tool(run_mcp_design_critic, a, cache_subdir="design_critic")
 
 
 def tool_style_pack(args: dict) -> dict:
@@ -1966,10 +1974,13 @@ TOOLS = [
             "matchGrain": {"type": "boolean"}, "maxJumpPx": {"type": "number"},
             "outDir": {"type": "string"}, "outMp4": {"type": "string"},
         }}, tool_flow_bridge),
-    ("design_critic", "Design-Critic (design_critic/1.0): 360px/ansigt/pacing/lysmatch QA, RFC 6902, maks. 3 runder m. rollback og diff-PNG.", {
+    ("design_critic", "Design-Critic (design_critic/1.0): rigtig tidslinje/rendered-frame 360px/kontrast/læsetid/Vision-ansigt/pacing QA, RFC 6902, maks. 3 runder m. rollback.", {
         "type": "object", "properties": {
             "action": {"type": "string", "enum": ["critique", "autofix", "rollback"]},
-            "targetSpec": {"type": "object"}, "maxIterations": {"type": "integer"},
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"},
+            "targetSpec": {"type": "object"},
+            "previewFrames": {"type": "array", "items": {"type": "string"}},
+            "mobileWidth": {"type": "integer"}, "maxIterations": {"type": "integer"},
             "targetScore": {"type": "number"}, "historyDir": {"type": "string"}, "round": {"type": "integer"},
         }}, tool_design_critic),
     ("style_pack", "Stilpakker (style_pack/1.0): 3 packs, fælles motion_pack/2.0-renderer, 3-frame sheet, Lookbook A/B og persistens på tidslinje.", {
