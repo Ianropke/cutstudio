@@ -45,7 +45,7 @@ from cutstudio.inspect import (
     to_png_bytes,
 )
 from cutstudio.mixed_media import build_freeze_sketch_clip, track_video_point
-from cutstudio.mcp_envelope import StudioToolError, err_envelope
+from cutstudio.mcp_envelope import StudioToolError, err_envelope, ok_envelope
 from cutstudio.motion_anchor import mcp_motion_anchor as run_mcp_motion_anchor
 from cutstudio.character_bridge import mcp_character_studio as run_mcp_character_studio
 from cutstudio.motion_pack import mcp_motion_pack as run_mcp_motion_pack
@@ -1404,6 +1404,21 @@ def tool_audit_timeline_seams(args: dict) -> dict:
 
 
 _NEW_TOOL_WRITE_KEYS = ("outPath", "outDir", "outMp4", "outPng", "historyDir", "previewPng")
+_NEW_TOOL_READ_KEYS = (
+    "videoPath",
+    "incomingVideo",
+    "outgoingVideo",
+    "bridgeMp4",
+    "exitAnchorPng",
+    "entryAnchorPng",
+    "referencePath",
+    "targetMp4",
+    "referenceMp4",
+    "platePath",
+    "overlayPath",
+    "mp4Path",
+)
+_NEW_TOOL_READ_LIST_KEYS = ("cameraPaths", "previewFrames")
 
 
 def _check_not_in_raw_dir(target: Path, store) -> None:
@@ -1455,14 +1470,40 @@ def _validate_new_tool_args(args: dict, *, store, cache_subdir: str) -> tuple[di
             raise StudioToolError("PATH_OUTSIDE_ROOT", f"libraryRoot escapes allowed roots: {lib_override}")
         safe_args["libraryRoot"] = str(cand)
 
+    base_root = store.resolve_project_root(pid).resolve() if pid else store.workspace_root.resolve()
+
+    def _resolve_rel(raw_val: str, *, allow_outside_if_abs: bool = True) -> Path:
+        p = Path(str(raw_val)).expanduser()
+        if p.is_absolute():
+            target = p.resolve()
+            if not allow_outside_if_abs and not target.is_relative_to(base_root):
+                raise StudioToolError("PATH_OUTSIDE_ROOT", f"Path escapes base root: {raw_val}")
+            return target
+        target = (base_root / p).resolve()
+        if not target.is_relative_to(base_root):
+            raise StudioToolError("PATH_OUTSIDE_ROOT", f"Path escapes project/workspace root: {raw_val}")
+        return target
+
+    for k in _NEW_TOOL_READ_KEYS:
+        raw_val = safe_args.get(k)
+        if raw_val is None or not str(raw_val).strip():
+            continue
+        safe_args[k] = str(_resolve_rel(str(raw_val)))
+
+    for k in _NEW_TOOL_READ_LIST_KEYS:
+        raw_list = safe_args.get(k)
+        if not isinstance(raw_list, list):
+            continue
+        safe_args[k] = [
+            str(_resolve_rel(str(item))) if (isinstance(item, str) and item.strip()) else item
+            for item in raw_list
+        ]
+
     for k in _NEW_TOOL_WRITE_KEYS:
         raw_val = safe_args.get(k)
         if raw_val is None or not str(raw_val).strip():
             continue
-        p = Path(str(raw_val)).expanduser()
-        target = p.resolve() if p.is_absolute() else (store.workspace_root / p).resolve()
-        if not p.is_absolute() and not target.is_relative_to(store.workspace_root.resolve()):
-            raise StudioToolError("PATH_OUTSIDE_ROOT", f"{k} escapes workspace root: {raw_val}")
+        target = _resolve_rel(str(raw_val))
         _check_not_in_raw_dir(target, store)
         if pid:
             store.assert_writable(pid, target, is_edit=True)
@@ -1588,6 +1629,41 @@ def tool_style_pack(args: dict) -> dict:
         env["data"]["timelineId"] = tid
         return _text_res(env)
     return _run_guarded_tool(run_mcp_style_pack, args, cache_subdir="style_pack")
+
+
+def tool_configure_speech_chain(args: dict) -> dict:
+    store = _get_store()
+    pid = str(args.get("projectId") or "").strip()
+    tid = str(args.get("timelineId") or "").strip()
+    if not pid or not tid:
+        return _text_res(err_envelope("INVALID_ARGUMENTS", "projectId og timelineId er påkrævet."))
+    try:
+        tl = store.load_timeline(pid, tid)
+    except Exception as exc:
+        return _text_res(err_envelope("TARGET_NOT_FOUND", f"Kunne ikke loade tidslinje: {exc}"))
+    tl.speech_chain_enabled = bool(args.get("enabled", True))
+    if args.get("targetLufs") is not None:
+        tl.target_lufs = float(args["targetLufs"])
+    if args.get("autoDuckMusicDb") is not None:
+        tl.auto_duck_music_db = float(args["autoDuckMusicDb"])
+    if args.get("roomToneGainDb") is not None:
+        tl.room_tone_gain_db = float(args["roomToneGainDb"])
+    if args.get("roomTonePath") is not None:
+        rtp = str(args["roomTonePath"]).strip()
+        tl.room_tone_path = rtp or None
+    try:
+        store.save_timeline(pid, tid, tl)
+    except Exception as exc:
+        return _text_res(err_envelope("READ_ONLY_TARGET", str(exc)))
+    return _text_res(ok_envelope({
+        "projectId": pid,
+        "timelineId": tid,
+        "speech_chain_enabled": tl.speech_chain_enabled,
+        "target_lufs": tl.target_lufs,
+        "auto_duck_music_db": tl.auto_duck_music_db,
+        "room_tone_gain_db": tl.room_tone_gain_db,
+        "room_tone_path": tl.room_tone_path,
+    }))
 
 
 def tool_media_sync_color(args: dict) -> dict:
@@ -1991,6 +2067,13 @@ TOOLS = [
             "title": {"type": "string"}, "subtitle": {"type": "string"}, "platePath": {"type": "string"},
             "preferChrome": {"type": "boolean", "default": True}, "outPng": {"type": "string"},
         }}, tool_style_pack),
+    ("configure_speech_chain", "Tænd/sluk og konfigurér CutStudios tale-lydkæde (highpass 80Hz, afftdn, EQ, -16 LUFS, auto-ducking & room tone) på en tidslinje.", {
+        "type": "object", "required": ["projectId", "timelineId"], "properties": {
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"},
+            "enabled": {"type": "boolean", "default": True},
+            "targetLufs": {"type": "number"}, "autoDuckMusicDb": {"type": "number"},
+            "roomToneGainDb": {"type": "number"}, "roomTonePath": {"type": "string"},
+        }}, tool_configure_speech_chain),
     ("media_sync_color", "Flerkamera FFT-lydsynk og CIE LAB farvematch m. før/efter preview.", {
         "type": "object", "properties": {
             "action": {"type": "string", "enum": ["sync", "color_match"]},
@@ -2066,6 +2149,7 @@ COMPACT_TOOLS = [
     next(t for t in FULL_TOOLS if t[0] == "flow_bridge"),
     next(t for t in FULL_TOOLS if t[0] == "design_critic"),
     next(t for t in FULL_TOOLS if t[0] == "style_pack"),
+    next(t for t in FULL_TOOLS if t[0] == "configure_speech_chain"),
     next(t for t in FULL_TOOLS if t[0] == "media_sync_color"),
     ("optical_title", "Tilføj, ret, slet, list eller preview én frame af V2 Optical Title (16mm) med standard ok/error-envelope.", {
         "type": "object", "required": ["projectId", "timelineId"], "properties": {
