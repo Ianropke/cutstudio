@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw
 from cutstudio.media_bin import get_ffmpeg_bin, get_ffprobe_bin
 from cutstudio.schema import CropBox
 from cutstudio.studio_fabric import heavy_compute_guard
+from cutstudio import vision_faces as _vision_faces
 
 REFRAME_SCHEMA_VERSION = "smart_reframe/1.0"
 
@@ -92,25 +93,44 @@ def compute_face_tracked_reframe(
     keyframes: list[dict[str, Any]] = []
     preview_frames: list[tuple[np.ndarray, CropBox]] = []
 
-    with heavy_compute_guard("smart_reframe", studio="cutstudio", timeout_sec=60.0):
-        with tempfile.TemporaryDirectory(prefix="reframe_") as td:
-            subprocess.run(
-                [
-                    get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
-                    "-i", str(vp),
-                    "-vf", f"fps={float(sample_fps):.2f},scale=240:-2",
-                    "-frames:v", "40",
-                    str(Path(td) / "f_%04d.png"),
-                ],
-                check=False, timeout=45,
-            )
-            files = sorted(Path(td).glob("f_*.png"))
-            prev_cx, prev_cy = 0.5, 0.45
-            raw_samples: list[tuple[float, np.ndarray, float, float, float]] = []
+    with tempfile.TemporaryDirectory(prefix="reframe_") as td:
+        subprocess.run(
+            [
+                get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(vp),
+                "-vf", f"fps={float(sample_fps):.2f},scale=640:-2",
+                "-frames:v", "40",
+                str(Path(td) / "f_%04d.png"),
+            ],
+            check=False, timeout=45,
+        )
+        files = sorted(Path(td).glob("f_*.png"))
+        vision_res = _vision_faces.detect_faces_in_images(files)
+        vision_available = (vision_res.get("backend") == "apple_vision_faces" and not vision_res.get("isFallback"))
+        faces_by_path: dict[str, list[dict[str, Any]]] = {}
+        if vision_available:
+            for item in vision_res.get("results") or []:
+                faces_by_path[str(Path(item["path"]).resolve())] = list(item.get("faces") or [])
+
+        used_vision_face = False
+        prev_cx, prev_cy = 0.5, 0.45
+        raw_samples: list[tuple[float, np.ndarray, float, float, float]] = []
+        with heavy_compute_guard("smart_reframe", studio="cutstudio", timeout_sec=60.0):
             for i, fp in enumerate(files):
                 t = round(min(dur, i / max(0.1, float(sample_fps))), 2)
                 rgb = np.asarray(Image.open(fp).convert("RGB"), dtype=np.uint8)
-                rcx, rcy, conf = _subject_center_fallback(rgb)
+                vfaces = faces_by_path.get(str(fp.resolve()), []) if vision_available else []
+                if vfaces:
+                    used_vision_face = True
+                    # Track primary (largest) Vision face center
+                    x0, y0, x1, y1 = vfaces[0]["box"]
+                    rcx = float((x0 + x1) * 0.5)
+                    rcy = float((y0 + y1) * 0.5)
+                    conf = float(vfaces[0].get("confidence") or 0.9)
+                    source = "apple_vision_faces"
+                else:
+                    rcx, rcy, conf = _subject_center_fallback(rgb)
+                    source = "skin_saliency_fallback"
                 if i == 0:
                     sx, sy = rcx, rcy
                 else:
@@ -120,13 +140,23 @@ def compute_face_tracked_reframe(
                     sy = prev_cy if abs(dy) < deadband else prev_cy + smooth_alpha * dy
                 prev_cx, prev_cy = sx, sy
                 raw_samples.append((t, rgb, sx, sy, conf))
-                keyframes.append({"time_sec": t, "cx": round(sx, 4), "cy": round(sy, 4), "confidence": round(conf, 3)})
+                keyframes.append({
+                    "time_sec": t,
+                    "cx": round(sx, 4),
+                    "cy": round(sy, 4),
+                    "confidence": round(conf, 3),
+                    "source": source,
+                    "face_count": len(vfaces),
+                })
 
             if raw_samples:
                 pick_idxs = sorted({0, len(raw_samples) // 2, len(raw_samples) - 1})
                 for idx in pick_idxs:
                     _, rgb, sx, sy, _ = raw_samples[idx]
                     preview_frames.append((rgb, _build_crop_box(sx, sy, src_w, src_h, target_aspect)))
+
+    backend = "apple_vision_faces" if used_vision_face else ("apple_vision_faces_no_faces" if vision_available else "skin_saliency_fallback")
+    is_fallback = not used_vision_face
 
     if keyframes:
         med_cx = float(np.median([k["cx"] for k in keyframes]))
@@ -156,8 +186,8 @@ def compute_face_tracked_reframe(
     return {
         "schema_version": REFRAME_SCHEMA_VERSION,
         "target_aspect": target_aspect,
-        "isFallback": True,
-        "backend": "skin_saliency_fallback",
+        "isFallback": is_fallback,
+        "backend": backend,
         "crop_box": crop.model_dump(),
         "center": {"cx": round(med_cx, 4), "cy": round(med_cy, 4)},
         "keyframes": keyframes,
