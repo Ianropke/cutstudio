@@ -1550,6 +1550,35 @@ def tool_design_critic(args: dict) -> dict:
 
 
 def tool_style_pack(args: dict) -> dict:
+    store = _get_store()
+    action = str(args.get("action") or "list").strip().lower()
+    if action == "apply" and args.get("projectId") and args.get("timelineId"):
+        pid = str(args["projectId"])
+        tid = str(args["timelineId"])
+        try:
+            safe_args, _ = _validate_new_tool_args(args, store=store, cache_subdir="style_pack")
+        except StudioToolError as exc:
+            return _text_res(exc.to_envelope())
+        except PermissionError as exc:
+            return _text_res(err_envelope("READ_ONLY_TARGET", str(exc)))
+        env, _ = run_mcp_style_pack(safe_args)
+        if not env.get("ok"):
+            return _text_res(env)
+        pack = env["data"]["pack"]
+        grade = dict(pack.get("grade") or {})
+        tl = store.load_timeline(pid, tid)
+        tl.style_pack = pack["id"]
+        if grade.get("lut"):
+            tl.look_lut = str(grade["lut"])
+        if grade.get("filmGrain") is not None:
+            tl.film_grain = float(grade["filmGrain"])
+        if grade.get("targetLufs") is not None:
+            tl.target_lufs = float(grade["targetLufs"])
+        store.save_timeline(pid, tid, tl)
+        env["data"]["persisted"] = True
+        env["data"]["projectId"] = pid
+        env["data"]["timelineId"] = tid
+        return _text_res(env)
     return _run_guarded_tool(run_mcp_style_pack, args, cache_subdir="style_pack")
 
 
@@ -1943,11 +1972,13 @@ TOOLS = [
             "targetSpec": {"type": "object"}, "maxIterations": {"type": "integer"},
             "targetScore": {"type": "number"}, "historyDir": {"type": "string"}, "round": {"type": "integer"},
         }}, tool_design_critic),
-    ("style_pack", "Stilpakker (style_pack/1.0): 3 packs, 3-frame sheet & Lookbook A/B.", {
+    ("style_pack", "Stilpakker (style_pack/1.0): 3 packs, fælles motion_pack/2.0-renderer, 3-frame sheet, Lookbook A/B og persistens på tidslinje.", {
         "type": "object", "properties": {
             "action": {"type": "string", "enum": ["list", "get", "preview_sheet", "lookbook_ab", "apply"]},
             "packId": {"type": "string"}, "packA": {"type": "string"}, "packB": {"type": "string"},
-            "title": {"type": "string"}, "subtitle": {"type": "string"}, "outPng": {"type": "string"},
+            "projectId": {"type": "string"}, "timelineId": {"type": "string"},
+            "title": {"type": "string"}, "subtitle": {"type": "string"}, "platePath": {"type": "string"},
+            "preferChrome": {"type": "boolean", "default": True}, "outPng": {"type": "string"},
         }}, tool_style_pack),
     ("media_sync_color", "Flerkamera FFT-lydsynk og CIE LAB farvematch m. før/efter preview.", {
         "type": "object", "properties": {
