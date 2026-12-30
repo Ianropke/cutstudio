@@ -12,6 +12,7 @@ from PIL import Image
 
 from cutstudio.media_bin import get_ffmpeg_bin, get_ffprobe_bin
 from cutstudio.studio_fabric import heavy_compute_guard
+from cutstudio import vision_faces as _vision_faces
 
 BEST_MOMENTS_SCHEMA_VERSION = "best_moments/1.0"
 
@@ -71,13 +72,45 @@ def score_best_moments(
     enable_vision: bool = True,
     sample_fps: float = 1.0,
 ) -> dict[str, Any]:
-    """Score candidate best moments combining audio energy, expression/subject presence & stability."""
+    """Score candidate best moments combining audio energy, Apple Vision face presence & stability."""
     vp = Path(video_path).resolve()
-    is_fallback = True
-    backend = "heuristic_expression_fallback"
+    dur = _probe_duration(vp)
+    if dur <= 0.0:
+        return {
+            "schema_version": BEST_MOMENTS_SCHEMA_VERSION,
+            "isFallback": True,
+            "backend": "no_frames",
+            "moments": [],
+        }
 
-    with heavy_compute_guard("best_moments_score", studio="cutstudio", timeout_sec=60.0):
-        frames = _sample_frames(vp, sample_fps=sample_fps)
+    frames: list[tuple[float, np.ndarray, list[dict[str, Any]]]] = []
+    vision_available = False
+    with tempfile.TemporaryDirectory(prefix="best_moments_") as td:
+        subprocess.run(
+            [
+                get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(vp),
+                "-vf", f"fps={float(sample_fps):.2f},scale=480:-2",
+                "-frames:v", "30",
+                str(Path(td) / "f_%04d.png"),
+            ],
+            check=False, timeout=45,
+        )
+        files = sorted(Path(td).glob("f_*.png"))
+        faces_by_path: dict[str, list[dict[str, Any]]] = {}
+        if enable_vision and files:
+            vres = _vision_faces.detect_faces_in_images(files)
+            if vres.get("backend") == "apple_vision_faces" and not vres.get("isFallback"):
+                vision_available = True
+                for item in vres.get("results") or []:
+                    faces_by_path[str(Path(item["path"]).resolve())] = list(item.get("faces") or [])
+        with heavy_compute_guard("best_moments_score", studio="cutstudio", timeout_sec=60.0):
+            for i, fp in enumerate(files):
+                t = round(min(dur, i / max(0.1, float(sample_fps))), 2)
+                frames.append((t, np.asarray(Image.open(fp).convert("RGB"), dtype=np.uint8), faces_by_path.get(str(fp.resolve()), [])))
+
+    is_fallback = not vision_available
+    backend = "apple_vision_faces" if vision_available else ("disabled" if not enable_vision else "heuristic_expression_fallback")
 
     if not frames:
         return {
@@ -91,7 +124,7 @@ def score_best_moments(
     scored: list[dict[str, Any]] = []
     prev_gray: np.ndarray | None = None
 
-    for t_sec, rgb in frames:
+    for t_sec, rgb, vfaces in frames:
         gray = 0.2126 * rgb[..., 0].astype(np.float32) + 0.7152 * rgb[..., 1].astype(np.float32) + 0.0722 * rgb[..., 2].astype(np.float32)
         if prev_gray is None:
             stability = 0.85
@@ -105,13 +138,30 @@ def score_best_moments(
             min_dt = min(abs(t_sec - p) for p in peaks)
             audio_score = max(0.0, 1.0 - min_dt / 1.5)
 
-        expr_score = _expression_score_fallback(rgb) if enable_vision else 0.0
+        if not enable_vision:
+            expr_score = 0.0
+        elif vision_available:
+            if vfaces:
+                best = vfaces[0]
+                x0, y0, x1, y1 = best["box"]
+                area = max(0.0, (x1 - x0) * (y1 - y0))
+                conf = float(best.get("confidence") or 0.85)
+                cx = (x0 + x1) * 0.5
+                center_bonus = max(0.0, 1.0 - abs(cx - 0.5) * 1.4)
+                expr_score = round(min(1.0, 0.45 * conf + 0.35 * min(1.0, area * 14.0) + 0.20 * center_bonus), 3)
+            else:
+                expr_score = 0.0
+        else:
+            expr_score = _expression_score_fallback(rgb)
+
         total = round(0.40 * audio_score + 0.35 * expr_score + 0.25 * stability, 3)
 
         reasons: list[str] = []
         if audio_score >= 0.6:
             reasons.append("audio_peak")
-        if expr_score >= 0.45:
+        if vision_available and vfaces:
+            reasons.append("face_detected")
+        elif expr_score >= 0.45:
             reasons.append("subject_presence")
         if stability >= 0.8:
             reasons.append("stable")
@@ -124,6 +174,7 @@ def score_best_moments(
             "audio_score": round(audio_score, 3),
             "expression_score": expr_score,
             "stability_score": round(stability, 3),
+            "face_count": len(vfaces),
             "reason": ",".join(reasons),
         })
 

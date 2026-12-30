@@ -61,8 +61,9 @@ def test_story_memory_word_boundary_moods_and_person_search(tmp_path: Path) -> N
         },
     }
     sm_p.write_text(json.dumps(doc), encoding="utf-8")
-    hits = search_story_memory(tmp_path, person="ian")
-    assert [h["clip_id"] for h in hits] == ["c2"], hits
+    with pytest.raises(StudioToolError) as ei:
+        search_story_memory(tmp_path, person="ian")
+    assert ei.value.code == "NOT_SUPPORTED"
 
 
 def test_motion_pack_fallback_reason_and_style_packs_fail_closed() -> None:

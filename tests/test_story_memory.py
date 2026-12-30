@@ -86,20 +86,29 @@ def _sample_index(proj: Path) -> ClipsIndex:
 
 
 def test_story_memory_index_search_person_and_outline(tmp_path: Path) -> None:
+    import pytest
+    from cutstudio.mcp_envelope import StudioToolError
+
     idx = _sample_index(tmp_path)
     doc = index_project_story_memory(tmp_path, idx, run_whisper=False, run_vision=True)
     assert doc["schema_version"] == STORY_MEMORY_SCHEMA_VERSION
     assert doc["clip_count"] == 3
-    assert doc["person_count"] >= 1
-    assert doc["backends"]["visionIsFallback"] is True
+    assert doc["person_count"] == 0
+    assert doc["backends"]["persons"] == "not_supported"
     assert story_memory_path(tmp_path).is_file()
 
-    persons = list_story_persons(tmp_path)
-    assert persons
-    p0 = persons[0]["person_id"]
-    renamed = assign_person_name(tmp_path, p0, "Ian", role="groom")
-    assert renamed["name"] == "Ian"
-    assert renamed["role"] == "groom"
+    # Person clustering/search based on color histograms is removed and reports NOT_SUPPORTED
+    with pytest.raises(StudioToolError) as ei:
+        list_story_persons(tmp_path)
+    assert ei.value.code == "NOT_SUPPORTED"
+
+    with pytest.raises(StudioToolError) as ei:
+        assign_person_name(tmp_path, "person_001", "Ian", role="groom")
+    assert ei.value.code == "NOT_SUPPORTED"
+
+    with pytest.raises(StudioToolError) as ei:
+        search_story_memory(tmp_path, person="Ian")
+    assert ei.value.code == "NOT_SUPPORTED"
 
     # Search by quote
     q_hits = search_story_memory(tmp_path, quote="elsker dig")
@@ -110,10 +119,6 @@ def test_story_memory_index_search_person_and_outline(tmp_path: Path) -> None:
     # Search by mood
     m_hits = search_story_memory(tmp_path, mood="dramatic")
     assert any(h["clip_id"] == "clip_night" for h in m_hits)
-
-    # Search by person
-    p_hits = search_story_memory(tmp_path, person="Ian")
-    assert len(p_hits) >= 1
 
     # Assemble outline + contact sheet
     outline, sheet = assemble_story_outline(tmp_path, prompt="kærlighed og skål", target_duration_sec=12.0)

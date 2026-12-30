@@ -122,74 +122,9 @@ def _extract_sample_frame_rgb(media_path: Path, time_sec: float = 0.0, size: tup
             pass
 
 
-def _detect_face_regions_fallback(rgb: np.ndarray) -> tuple[list[tuple[int, int, int, int]], str, bool]:
-    """Deterministic skin-tone / central-portrait region heuristic (explicitly tagged fallback)."""
-    h, w, _ = rgb.shape
-    r = rgb[:, :, 0].astype(np.float32)
-    g = rgb[:, :, 1].astype(np.float32)
-    b = rgb[:, :, 2].astype(np.float32)
-
-    # Simple YCbCr skin-like mask
-    cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b
-    cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b
-    skin = (cb >= 77) & (cb <= 127) & (cr >= 133) & (cr <= 173) & (r > 60)
-    frac = float(np.mean(skin))
-    if frac >= 0.03:
-        ys, xs = np.where(skin)
-        y0, y1 = int(np.percentile(ys, 10)), int(np.percentile(ys, 90))
-        x0, x1 = int(np.percentile(xs, 10)), int(np.percentile(xs, 90))
-        if (x1 - x0) >= w * 0.12 and (y1 - y0) >= h * 0.12:
-            return [(x0, y0, x1, y1)], "skin_cluster_fallback", True
-
-    # Fallback portrait patch in upper center if contrast suggests a subject
-    patch = rgb[int(h * 0.12):int(h * 0.65), int(w * 0.28):int(w * 0.72)]
-    if patch.size > 0 and float(np.std(patch)) >= 10.0:
-        return [(int(w * 0.28), int(h * 0.12), int(w * 0.72), int(h * 0.65))], "center_saliency_fallback", True
-    return [], "none", True
-
-
-def _compute_embedding(rgb: np.ndarray, box: tuple[int, int, int, int]) -> list[float]:
-    """Compact deterministic 24-dim normalized appearance embedding (RGB hist + gradient + luma stats)."""
-    x0, y0, x1, y1 = box
-    crop = rgb[max(0, y0):max(y0 + 1, y1), max(0, x0):max(x0 + 1, x1)]
-    if crop.size == 0:
-        crop = rgb
-    crop_f = crop.astype(np.float32) / 255.0
-
-    feats: list[float] = []
-    # 3 channels x 6-bin color histogram = 18 dims
-    for ch in range(3):
-        hist, _ = np.histogram(crop_f[:, :, ch], bins=6, range=(0.0, 1.0))
-        s = float(np.sum(hist)) or 1.0
-        feats.extend([float(v / s) for v in hist])
-
-    # Luma + saturation + simple gradient orientation energy = 6 dims
-    luma = 0.2126 * crop_f[:, :, 0] + 0.7152 * crop_f[:, :, 1] + 0.0722 * crop_f[:, :, 2]
-    sat = np.max(crop_f, axis=2) - np.min(crop_f, axis=2)
-    gx = float(np.mean(np.abs(np.diff(luma, axis=1)))) if luma.shape[1] > 1 else 0.0
-    gy = float(np.mean(np.abs(np.diff(luma, axis=0)))) if luma.shape[0] > 1 else 0.0
-    feats.extend([
-        float(np.mean(luma)),
-        float(np.std(luma)),
-        float(np.mean(sat)),
-        float(np.std(sat)),
-        gx,
-        gy,
-    ])
-    vec = np.asarray(feats, dtype=np.float32)
-    norm = float(np.linalg.norm(vec))
-    if norm > 1e-6:
-        vec = vec / norm
-    return [round(float(v), 5) for v in vec]
-
-
-def _cosine(a: list[float], b: list[float]) -> float:
-    va = np.asarray(a, dtype=np.float32)
-    vb = np.asarray(b, dtype=np.float32)
-    denom = float(np.linalg.norm(va) * np.linalg.norm(vb))
-    if denom <= 1e-8:
-        return 0.0
-    return float(np.dot(va, vb) / denom)
+_NOT_SUPPORTED_PERSON_MSG = (
+    "Personsøgning er ikke understøttet endnu — farvehistogram-baseret personklyngedannelse er fjernet."
+)
 
 
 def _derive_visual_mood(rgb: np.ndarray | None, audio_peak_count: int, text_blob: str) -> tuple[list[str], dict[str, float]]:
@@ -262,71 +197,6 @@ def _resolve_clip_media(clip: ClipEntry, project_root: Path) -> Path:
     return Path(clip.source_path)
 
 
-def _cluster_persons(
-    detections: list[dict[str, Any]],
-    existing_persons: dict[str, dict[str, Any]],
-    *,
-    similarity_threshold: float = 0.88,
-) -> tuple[dict[str, dict[str, Any]], dict[str, list[str]]]:
-    """Deterministically assign appearance embeddings to stable person_IDs."""
-    persons: dict[str, dict[str, Any]] = {}
-    for pid, meta in existing_persons.items():
-        persons[pid] = {
-            "person_id": pid,
-            "name": meta.get("name") or pid,
-            "role": meta.get("role") or "",
-            "centroid": list(meta.get("centroid") or []),
-            "clip_ids": [],
-            "sample_count": 0,
-        }
-
-    clip_to_persons: dict[str, set[str]] = collections.defaultdict(set)
-    for det in detections:
-        emb = det["embedding"]
-        cid = det["clip_id"]
-        best_pid: str | None = None
-        best_sim = -1.0
-        for pid, pmeta in persons.items():
-            if not pmeta["centroid"]:
-                continue
-            sim = _cosine(emb, pmeta["centroid"])
-            if sim > best_sim:
-                best_sim = sim
-                best_pid = pid
-
-        if best_pid is None or best_sim < similarity_threshold:
-            idx = len(persons) + 1
-            best_pid = f"person_{idx:03d}"
-            while best_pid in persons:
-                idx += 1
-                best_pid = f"person_{idx:03d}"
-            persons[best_pid] = {
-                "person_id": best_pid,
-                "name": best_pid,
-                "role": "",
-                "centroid": list(emb),
-                "clip_ids": [],
-                "sample_count": 1,
-            }
-        else:
-            pmeta = persons[best_pid]
-            n = int(pmeta["sample_count"])
-            old_c = np.asarray(pmeta["centroid"], dtype=np.float32)
-            new_e = np.asarray(emb, dtype=np.float32)
-            merged = (old_c * max(1, n) + new_e) / float(max(1, n) + 1)
-            norm = float(np.linalg.norm(merged))
-            if norm > 1e-6:
-                merged = merged / norm
-            pmeta["centroid"] = [round(float(v), 5) for v in merged]
-            pmeta["sample_count"] = n + 1
-
-        if cid not in persons[best_pid]["clip_ids"]:
-            persons[best_pid]["clip_ids"].append(cid)
-        clip_to_persons[cid].add(best_pid)
-
-    return persons, {cid: sorted(pids) for cid, pids in clip_to_persons.items()}
-
-
 def _build_idf(docs: list[list[str]]) -> dict[str, float]:
     n = max(1, len(docs))
     df: dict[str, int] = collections.Counter()
@@ -372,15 +242,12 @@ def index_project_story_memory(
     """Index all clips into `<project_root>/story_memory.json`."""
     project_root = project_root.resolve()
     out_path = story_memory_path(project_root)
-    existing = _load_json(out_path) or {}
-    existing_persons = existing.get("persons") if isinstance(existing.get("persons"), dict) else {}
 
-    detections: list[dict[str, Any]] = []
     clip_records: dict[str, dict[str, Any]] = {}
     used_whisper = False
     is_fallback_transcript = True
+    vision_backend = "not_supported"
     is_fallback_vision = True
-    vision_backend = "disabled"
 
     guard_ctx = (
         heavy_compute_guard("story_memory_index", studio="cutstudio", timeout_sec=120.0)
@@ -412,18 +279,6 @@ def index_project_story_memory(
                     t_fallback = w_fb
                     used_whisper = True
                     is_fallback_transcript = False
-
-            if run_vision and rgb is not None:
-                boxes, v_backend, v_fb = _detect_face_regions_fallback(rgb)
-                vision_backend = v_backend
-                is_fallback_vision = is_fallback_vision and v_fb
-                for box in boxes:
-                    detections.append({
-                        "clip_id": clip.clip_id,
-                        "box": list(box),
-                        "embedding": _compute_embedding(rgb, box),
-                        "backend": v_backend,
-                    })
 
             quotes = [
                 {"start_sec": t["start_sec"], "end_sec": t["end_sec"], "text": t["text"]}
@@ -466,29 +321,20 @@ def index_project_story_memory(
         if guard_ctx is not None:
             guard_ctx.__exit__(None, None, None)
 
-    persons, clip_to_persons = _cluster_persons(
-        detections, existing_persons, similarity_threshold=similarity_threshold
-    )
-
-    # Fold known analysis people labels into clip searchable text and person aliases if 1:1
-    for cid, pids in clip_to_persons.items():
-        if cid in clip_records:
-            clip_records[cid]["person_ids"] = pids
-            names = clip_records[cid]["known_names"]
-            if len(pids) == 1 and len(names) == 1 and persons[pids[0]]["name"] == pids[0]:
-                persons[pids[0]]["name"] = names[0]
+    persons: dict[str, dict[str, Any]] = {}
 
     doc = {
         "schema_version": STORY_MEMORY_SCHEMA_VERSION,
         "updated_at": _utc_now(),
         "project_root": str(project_root),
         "clip_count": len(clip_records),
-        "person_count": len(persons),
+        "person_count": 0,
         "backends": {
             "transcript": "whisper" if used_whisper else ("clips_index" if not is_fallback_transcript else "none"),
             "transcriptIsFallback": is_fallback_transcript,
             "vision": vision_backend,
             "visionIsFallback": is_fallback_vision,
+            "persons": "not_supported",
         },
         "persons": persons,
         "clips": clip_records,
@@ -527,40 +373,13 @@ def assign_person_name(
     name: str,
     role: str = "",
 ) -> dict[str, Any]:
-    """Rename/annotate a clustered person_ID inside `story_memory.json`."""
-    path = story_memory_path(project_root)
-    doc = _load_json(path)
-    if not doc:
-        raise StudioToolError("TARGET_NOT_FOUND", f"story_memory.json mangler i {project_root}")
-    persons = doc.get("persons") or {}
-    if person_id not in persons:
-        raise StudioToolError("TARGET_NOT_FOUND", f"Ukendt person_id '{person_id}'")
-    clean_name = str(name or "").strip()
-    if not clean_name:
-        raise StudioToolError("INVALID_ARGUMENTS", "Person-navn må ikke være tomt.")
-    persons[person_id]["name"] = clean_name
-    if role:
-        persons[person_id]["role"] = str(role).strip()
-    doc["persons"] = persons
-    doc["updated_at"] = _utc_now()
-    _atomic_write_json(path, doc)
-    return persons[person_id]
+    """Person clustering/search is explicitly disabled until real face embeddings exist."""
+    raise StudioToolError("NOT_SUPPORTED", _NOT_SUPPORTED_PERSON_MSG)
 
 
 def list_story_persons(project_root: Path) -> list[dict[str, Any]]:
-    doc = _load_json(story_memory_path(project_root)) or {}
-    persons = doc.get("persons") or {}
-    out = []
-    for pid in sorted(persons):
-        meta = persons[pid]
-        out.append({
-            "person_id": pid,
-            "name": meta.get("name") or pid,
-            "role": meta.get("role") or "",
-            "clip_count": len(meta.get("clip_ids") or []),
-            "clip_ids": list(meta.get("clip_ids") or []),
-        })
-    return out
+    """Person clustering/search is explicitly disabled until real face embeddings exist."""
+    raise StudioToolError("NOT_SUPPORTED", _NOT_SUPPORTED_PERSON_MSG)
 
 
 def search_story_memory(
@@ -572,7 +391,9 @@ def search_story_memory(
     quote: str | None = None,
     limit: int = 12,
 ) -> list[dict[str, Any]]:
-    """Hybrid TF-IDF cosine + lexical + person/mood/quote search over story_memory.json."""
+    """Hybrid TF-IDF cosine + lexical + mood/quote search over story_memory.json (person search returns NOT_SUPPORTED)."""
+    if person is not None and str(person).strip():
+        raise StudioToolError("NOT_SUPPORTED", _NOT_SUPPORTED_PERSON_MSG)
     doc = _load_json(story_memory_path(project_root))
     if not doc:
         raise StudioToolError("TARGET_NOT_FOUND", f"story_memory.json mangler i {project_root}. Kør action='index' først.")
@@ -710,14 +531,10 @@ def assemble_story_outline(
     target_duration_sec: float = 30.0,
 ) -> tuple[dict[str, Any], Image.Image]:
     """Build a narrative beat outline and preview contact sheet from story_memory.json."""
+    if persons:
+        raise StudioToolError("NOT_SUPPORTED", _NOT_SUPPORTED_PERSON_MSG)
     hits: list[dict[str, Any]] = []
     seen: set[str] = set()
-    if persons:
-        for p in persons:
-            for h in search_story_memory(project_root, query=prompt, person=p, limit=6):
-                if h["clip_id"] not in seen:
-                    seen.add(h["clip_id"])
-                    hits.append(h)
     if moods:
         for m in moods:
             for h in search_story_memory(project_root, query=prompt, mood=m, limit=6):
