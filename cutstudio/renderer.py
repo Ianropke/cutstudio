@@ -1915,6 +1915,7 @@ def render_timeline(
             sc_trig_labels: list[str] = []
             sc_key_labels: list[str] = []
             other_labels: list[str] = [f"[{base_a_idx}:a]"]
+            emit_sc_key = bool(sc_duck_active and any(r == "music" for *_, r in audio_tracks))
 
             for a_idx, (wav_p, start_sec, gain_db, fade_in, fade_out, dur_sec, kf_filter, role_tag) in enumerate(audio_tracks):
                 cmd += ["-i", str(wav_p)]
@@ -1935,12 +1936,13 @@ def render_timeline(
                     mus_labels.append(lbl)
                 elif role_tag in ("vo", "ambient"):
                     sc_trig_labels.append(lbl)
-                    input_idx += 1
-                    # Independent demuxer input for sidechaincompress key (avoids FFmpeg 8.0 asplit diamond deadlock)
-                    cmd += ["-i", str(wav_p)]
-                    key_lbl = f"[a_sc_key_{a_idx}]"
-                    filter_parts.append(f"[{input_idx}:a]{','.join(chain)}{key_lbl}")
-                    sc_key_labels.append(key_lbl)
+                    if emit_sc_key:
+                        input_idx += 1
+                        # Independent demuxer input for sidechaincompress key (avoids FFmpeg 8.0 asplit diamond deadlock)
+                        cmd += ["-i", str(wav_p)]
+                        key_lbl = f"[a_sc_key_{a_idx}]"
+                        filter_parts.append(f"[{input_idx}:a]{','.join(chain)}{key_lbl}")
+                        sc_key_labels.append(key_lbl)
                 else:
                     other_labels.append(lbl)
                 input_idx += 1
