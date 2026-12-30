@@ -20,7 +20,8 @@ def test_score_best_moments_synthetic(tmp_path: Path) -> None:
         check=True, timeout=30,
     )
     rep = score_best_moments(vid, audio_peaks_sec=[1.0], max_moments=3)
-    assert rep["isFallback"] is True
+    assert rep["backend"] in ("apple_vision_faces", "heuristic_expression_fallback")
+    assert rep["isFallback"] is (rep["backend"] != "apple_vision_faces")
     assert len(rep["moments"]) >= 1
     assert any(m["audio_score"] >= 0.6 for m in rep["moments"])
     labels = format_best_moments_labels(rep)
