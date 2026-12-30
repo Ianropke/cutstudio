@@ -1633,7 +1633,7 @@ def tool_design_critic(args: dict) -> dict:
     if a.get("mp4Path") and not a.get("previewFrames"):
         raw_mp4 = str(a["mp4Path"])
         if a.get("projectId"):
-            mp4_p = resolve_project_path(store.project_dir(str(a["projectId"])), raw_mp4)
+            mp4_p = resolve_project_path(store.resolve_project_root(str(a["projectId"])), raw_mp4)
             sample_dir = store.project_cache_root(str(a["projectId"])) / "design_critic" / "samples"
         else:
             mp4_p = Path(raw_mp4).expanduser().resolve()

@@ -102,3 +102,37 @@ def test_tool_design_critic_mp4_path_samples_three_frames(tmp_path: Path) -> Non
     report = payload["data"]["report"]
     assert report["frames_sampled"] == 3
     assert any("Kontrastforhold" in i["message"] for i in report["issues"])
+
+
+def test_tool_design_critic_project_relative_mp4_path(tmp_path: Path, monkeypatch) -> None:
+    import mcp_server
+    from cutstudio.schema import Timeline
+    from cutstudio.project_store import ProjectStore
+
+    store = ProjectStore(tmp_path)
+    cfg = store.create_project(name="Critic MP4 Test", project_id="critic_mp4")
+    p_root = store.resolve_project_root(cfg.id)
+    exports = p_root / "exports"
+    exports.mkdir(parents=True, exist_ok=True)
+    mp4 = exports / "test.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=size=180x320:duration=1.5:rate=10",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(mp4),
+        ],
+        check=True,
+    )
+    tl = Timeline(name="Critic Test", fps=24.0, aspect_ratio="9:16", width=1080, height=1920)
+    store.save_timeline(cfg.id, "tl_critic", tl)
+
+    monkeypatch.setattr(mcp_server, "_get_store", lambda: store)
+    res = mcp_server.tool_design_critic({
+        "action": "critique",
+        "projectId": cfg.id,
+        "timelineId": "tl_critic",
+        "mp4Path": "exports/test.mp4",
+    })
+    payload = json.loads(res["content"][0]["text"])
+    assert payload["ok"] is True, payload
+    assert payload["data"]["report"]["frames_sampled"] == 3
