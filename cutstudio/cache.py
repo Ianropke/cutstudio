@@ -48,8 +48,11 @@ def compute_segment_cache_key(
 
     lut_fp = ""
     if timeline.look_lut:
-        lut_p = resolve_project_path(project_root, timeline.look_lut)
-        lut_fp = _file_fingerprint(lut_p)
+        if str(timeline.look_lut).strip().lower() in ("warm_editorial", "high_contrast_punch", "clean_neutral"):
+            lut_fp = f"builtin:{str(timeline.look_lut).strip().lower()}"
+        else:
+            lut_p = resolve_project_path(project_root, timeline.look_lut)
+            lut_fp = _file_fingerprint(lut_p)
 
     panel_fps = []
     for p in seg.companion_panels:
@@ -86,6 +89,7 @@ def compute_segment_cache_key(
         "is_hdr": bool(clip.is_hdr),
         "media_fp": media_fp,
         "lut_fp": lut_fp,
+        "style_pack": getattr(timeline, "style_pack", None),
         "w": int(eff_w or timeline.width),
         "h": int(eff_h or timeline.height),
         "fps": float(eff_fps or timeline.fps),

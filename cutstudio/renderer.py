@@ -982,6 +982,13 @@ def build_visual_glue_filter(
     return ",".join(parts), target_fps
 
 
+BUILTIN_GRADE_FILTERS: dict[str, str] = {
+    "warm_editorial": "eq=contrast=1.04:brightness=0.02:saturation=0.90,colorbalance=rs=0.05:gs=0.01:bs=-0.05:rm=0.03:bm=-0.03",
+    "high_contrast_punch": "eq=contrast=1.20:brightness=-0.03:saturation=1.25,colorbalance=rs=-0.02:bs=0.06:rh=0.02:bh=0.04",
+    "clean_neutral": "eq=contrast=1.03:brightness=0.01:saturation=1.02",
+}
+
+
 def build_look_filter(
     timeline: Timeline,
     project_root: Path,
@@ -989,16 +996,33 @@ def build_look_filter(
     proxy_fast: bool = False,
 ) -> str:
     parts: list[str] = []
-    if timeline.look_lut:
-        lut_p = resolve_project_path(project_root, timeline.look_lut)
-        if not lut_p.exists():
-            raise FileNotFoundError(f"LUT-fil ikke fundet: {lut_p}")
-        if not has_filter("lut3d"):
-            raise RuntimeError("FFmpeg mangler 'lut3d'-filteret til look_lut.")
-        escaped = str(lut_p).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
-        parts.append(f"lut3d=file='{escaped}'")
-    if timeline.film_grain > 0:
-        strength = max(1, int(round(timeline.film_grain)))
+    pack_grade: dict[str, Any] = {}
+    if getattr(timeline, "style_pack", None):
+        try:
+            from cutstudio.studio_fabric import get_style_pack
+
+            pack_grade = dict(get_style_pack(str(timeline.style_pack)).get("grade") or {})
+        except Exception:
+            pack_grade = {}
+
+    lut_ref = str(timeline.look_lut).strip() if timeline.look_lut else str(pack_grade.get("lut") or "").strip()
+    if lut_ref:
+        if lut_ref.lower() in BUILTIN_GRADE_FILTERS:
+            parts.append(BUILTIN_GRADE_FILTERS[lut_ref.lower()])
+        else:
+            lut_p = resolve_project_path(project_root, lut_ref)
+            if not lut_p.exists():
+                raise FileNotFoundError(f"LUT-fil ikke fundet: {lut_p}")
+            if not has_filter("lut3d"):
+                raise RuntimeError("FFmpeg mangler 'lut3d'-filteret til look_lut.")
+            escaped = str(lut_p).replace("\\", "/").replace(":", r"\:").replace("'", r"\'")
+            parts.append(f"lut3d=file='{escaped}'")
+
+    grain_val = float(timeline.film_grain or 0.0)
+    if grain_val <= 0.0 and pack_grade.get("filmGrain"):
+        grain_val = float(pack_grade["filmGrain"])
+    if grain_val > 0.0:
+        strength = max(1, int(round(grain_val)))
         parts.append(f"noise=alls={strength}:allf=t")
     vg_flt, _ = build_visual_glue_filter(getattr(timeline, "visual_glue", None), timeline.fps, proxy_fast=proxy_fast)
     if vg_flt:
