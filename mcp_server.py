@@ -1586,15 +1586,62 @@ def tool_flow_bridge(args: dict) -> dict:
     return _run_guarded_tool(run_mcp_flow_bridge, args, cache_subdir="flow_bridge")
 
 
+def _sample_mp4_preview_frames(mp4_path: Path, out_dir: Path, ratios: tuple[float, ...] = (0.2, 0.5, 0.8)) -> list[str]:
+    """Extract 3 evenly spaced preview PNGs from an MP4 for design_critic contrast & face checks."""
+    import subprocess
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dur_sec = 0.0
+    try:
+        probe = subprocess.run(
+            [
+                "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1", str(mp4_path),
+            ],
+            capture_output=True, text=True, timeout=15, check=True,
+        )
+        dur_sec = max(0.0, float(probe.stdout.strip()))
+    except Exception:
+        dur_sec = 0.0
+
+    sampled: list[str] = []
+    for idx, ratio in enumerate(ratios):
+        t_sec = round(max(0.0, dur_sec * ratio), 3) if dur_sec > 0.0 else 0.0
+        out_png = out_dir / f"critic_sample_{idx}_{int(ratio * 100)}.png"
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-ss", str(t_sec), "-i", str(mp4_path),
+                "-frames:v", "1", str(out_png),
+            ],
+            capture_output=True, text=True, timeout=20,
+        )
+        if proc.returncode == 0 and out_png.is_file():
+            sampled.append(str(out_png))
+    return sampled
+
+
 def tool_design_critic(args: dict) -> dict:
     a = dict(args or {})
+    store = _get_store()
     if a.get("projectId") and a.get("timelineId") and not a.get("targetSpec"):
-        store = _get_store()
         try:
             tl = store.load_timeline(str(a["projectId"]), str(a["timelineId"]))
             a["targetSpec"] = tl.model_dump()
         except Exception as exc:
             return _text_res(err_envelope("TARGET_NOT_FOUND", f"Kunne ikke loade tidslinje: {exc}"))
+    if a.get("mp4Path") and not a.get("previewFrames"):
+        raw_mp4 = str(a["mp4Path"])
+        if a.get("projectId"):
+            mp4_p = resolve_project_path(store.project_dir(str(a["projectId"])), raw_mp4)
+            sample_dir = store.project_cache_root(str(a["projectId"])) / "design_critic" / "samples"
+        else:
+            mp4_p = Path(raw_mp4).expanduser().resolve()
+            sample_dir = store.workspace_root / ".thumb_cache" / "_studio" / "design_critic" / "samples"
+        if mp4_p.is_file():
+            sampled = _sample_mp4_preview_frames(mp4_p, sample_dir)
+            if sampled:
+                a["previewFrames"] = sampled
     return _run_guarded_tool(run_mcp_design_critic, a, cache_subdir="design_critic")
 
 
@@ -2055,6 +2102,7 @@ TOOLS = [
             "action": {"type": "string", "enum": ["critique", "autofix", "rollback"]},
             "projectId": {"type": "string"}, "timelineId": {"type": "string"},
             "targetSpec": {"type": "object"},
+            "mp4Path": {"type": "string"},
             "previewFrames": {"type": "array", "items": {"type": "string"}},
             "mobileWidth": {"type": "integer"}, "maxIterations": {"type": "integer"},
             "targetScore": {"type": "number"}, "historyDir": {"type": "string"}, "round": {"type": "integer"},
@@ -2161,7 +2209,11 @@ COMPACT_TOOLS = [
         }}, tool_optical_title),
 ]
 
-PRODUCTION_TOOLS = list(COMPACT_TOOLS)
+PRODUCTION_TOOLS = [
+    *COMPACT_TOOLS,
+    next(t for t in FULL_TOOLS if t[0] == "create_project"),
+    next(t for t in FULL_TOOLS if t[0] == "ingest_media"),
+]
 
 TOOL_MAP = {name: fn for name, _, _, fn in [*FULL_TOOLS, *COMPACT_TOOLS, *PRODUCTION_TOOLS]}
 
