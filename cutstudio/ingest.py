@@ -77,13 +77,13 @@ def build_hdr_to_sdr_filter(scale_expr: str = "") -> str:
     if has_filter("zscale") and has_filter("tonemap"):
         return (
             f"{prefix}"
-            "zscale=t=linear:npl=100,format=gbrpf32le,"
-            "zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
+            "zscale=t=linear:npl=130,format=gbrpf32le,"
+            "zscale=p=bt709,tonemap=tonemap=mobius:desat=0,"
             "zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
         )
     if has_filter("tonemap"):
         return (
-            f"{prefix}format=gbrpf32le,tonemap=hable:desat=0,"
+            f"{prefix}format=gbrpf32le,tonemap=mobius:desat=0,"
             "colorspace=all=bt709:iall=bt2020:fast=1,format=yuv420p"
         )
     return f"{prefix}format=yuv420p"
