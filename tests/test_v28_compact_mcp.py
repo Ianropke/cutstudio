@@ -67,6 +67,7 @@ def test_cutstudio_compact_vs_full_profile_and_schema_size(tmp_path: Path) -> No
         "flow_bridge",
         "design_critic",
         "style_pack",
+        "configure_speech_chain",
         "media_sync_color",
         "optical_title",
     }
@@ -75,12 +76,12 @@ def test_cutstudio_compact_vs_full_profile_and_schema_size(tmp_path: Path) -> No
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
     ]
 
-    # 1) Unset STUDIO_MCP_PROFILE -> defaults to production (14 tools, within 12-16)
+    # 1) Unset STUDIO_MCP_PROFILE -> defaults to production (15 tools, within 12-16)
     r_unset = _rpc(base_msgs, tmp_path, profile=None)
     assert r_unset[0]["result"]["serverInfo"]["version"] == "2.8.0"
     tools_compact = r_unset[1]["result"]["tools"]
     assert {t["name"] for t in tools_compact} == expected_compact
-    assert len(tools_compact) == 14
+    assert len(tools_compact) == 15
     assert 12 <= len(tools_compact) <= 16
 
     # Explicit compact profile also works
